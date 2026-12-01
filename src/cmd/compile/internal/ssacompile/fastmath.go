@@ -57,9 +57,9 @@ func rewriteFastMath(v *ssa.Value, sharedDivisor bool) bool {
 		return false
 	}
 	x, y := v.Args[0], v.Args[1]
-	constOp, addOp, subOp, mulOp, divOp := ssaop.OpConst64F, ssaop.OpAdd64F, ssaop.OpSub64F, ssaop.OpMul64F, ssaop.OpDiv64F
+	constOp, addOp, subOp, mulOp, divOp, negOp := ssaop.OpConst64F, ssaop.OpAdd64F, ssaop.OpSub64F, ssaop.OpMul64F, ssaop.OpDiv64F, ssaop.OpNeg64F
 	if x.Type.Size() == 4 {
-		constOp, addOp, subOp, mulOp, divOp = ssaop.OpConst32F, ssaop.OpAdd32F, ssaop.OpSub32F, ssaop.OpMul32F, ssaop.OpDiv32F
+		constOp, addOp, subOp, mulOp, divOp, negOp = ssaop.OpConst32F, ssaop.OpAdd32F, ssaop.OpSub32F, ssaop.OpMul32F, ssaop.OpDiv32F, ssaop.OpNeg32F
 	}
 	isConst := func(a *ssa.Value, c float64) bool { return a.Op == constOp && a.AuxFloat() == c }
 	constant := func(c float64) bool {
@@ -81,6 +81,11 @@ func rewriteFastMath(v *ssa.Value, sharedDivisor bool) bool {
 			if isConst(y, 0) {
 				return constant(0)
 			}
+			if isConst(y, -1) {
+				v.Reset(negOp)
+				v.AddArg(x)
+				return true
+			}
 			// (x / y) * y -> x, in either operand order.
 			if x.Op == divOp && x.Args[1] == y {
 				v.CopyOf(x.Args[0])
@@ -100,8 +105,11 @@ func rewriteFastMath(v *ssa.Value, sharedDivisor bool) bool {
 			v.CopyOf(x)
 			return true
 		}
-		// (x - y) + y, including the commuted form.
+		// (x - y) + y, including the commuted form, and x + (-x) -> 0.
 		if v.Op == addOp {
+			if (x.Op == negOp && x.Args[0] == y) || (y.Op == negOp && y.Args[0] == x) {
+				return constant(0)
+			}
 			if x.Op == subOp && x.Args[1] == y {
 				v.CopyOf(x.Args[0])
 				return true
@@ -154,6 +162,19 @@ func rewriteFastMath(v *ssa.Value, sharedDivisor bool) bool {
 		if isConst(y, 1) {
 			v.CopyOf(x)
 			return true
+		}
+		if isConst(y, -1) {
+			v.Reset(negOp)
+			v.AddArg(x)
+			return true
+		}
+		if x.Op == mulOp {
+			for i, a := range x.Args {
+				if a == y {
+					v.CopyOf(x.Args[1-i])
+					return true
+				}
+			}
 		}
 		if y.Op == constOp {
 			c := 1 / y.AuxFloat()

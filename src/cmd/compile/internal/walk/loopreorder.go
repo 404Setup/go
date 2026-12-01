@@ -16,30 +16,112 @@ import (
 // reorderLoops runs before order lowers array accesses and loop initializers.
 func reorderLoops(fn *ir.Func) {
 	var edit func(ir.Node) ir.Node
+	var editStmts func([]ir.Node)
+	editStmts = func(stmts []ir.Node) {
+		var lastAssign *ir.AssignStmt
+		for idx, st := range stmts {
+			if _, isDecl := st.(*ir.Decl); isDecl {
+				continue
+			}
+			if loop, ok := st.(*ir.ForStmt); ok {
+				var preInit *ir.AssignStmt
+				if len(loop.Init()) == 0 {
+					preInit = lastAssign
+				}
+				if rep := reorderLoopWithInit(fn, loop, preInit); rep != nil {
+					stmts[idx] = rep
+					lastAssign = nil
+					continue
+				}
+			}
+			stmts[idx] = edit(st)
+			if as, ok := stmts[idx].(*ir.AssignStmt); ok {
+				lastAssign = as
+			} else {
+				lastAssign = nil
+			}
+		}
+	}
 	edit = func(n ir.Node) ir.Node {
+		if n == nil {
+			return nil
+		}
 		if loop, ok := n.(*ir.ForStmt); ok {
-			if replacement := reorderLoop(fn, loop); replacement != nil {
+			if replacement := reorderLoopWithInit(fn, loop, nil); replacement != nil {
 				return replacement
 			}
+			editStmts(loop.Body)
+			return n
+		}
+		switch s := n.(type) {
+		case *ir.BlockStmt:
+			editStmts(s.List)
+			return n
+		case *ir.IfStmt:
+			editStmts(s.Body)
+			editStmts(s.Else)
+			return n
+		case *ir.CaseClause:
+			editStmts(s.Body)
+			return n
 		}
 		ir.EditChildren(n, edit)
 		return n
 	}
-	for i, n := range fn.Body {
-		fn.Body[i] = edit(n)
+	editStmts(fn.Body)
+}
+
+func extractLoopFromStmts(stmts []ir.Node) (loop *ir.ForStmt, preInit *ir.AssignStmt, ok bool) {
+	var rem []ir.Node
+	for _, s := range stmts {
+		if _, isDecl := s.(*ir.Decl); isDecl {
+			continue
+		}
+		rem = append(rem, s)
 	}
+	if len(rem) == 1 {
+		f, ok := rem[0].(*ir.ForStmt)
+		return f, nil, ok
+	}
+	if len(rem) == 2 {
+		as, ok1 := rem[0].(*ir.AssignStmt)
+		f, ok2 := rem[1].(*ir.ForStmt)
+		if ok1 && ok2 && len(f.Init()) == 0 {
+			for _, n := range as.Init() {
+				if d, ok := n.(*ir.Decl); !ok || d.Op() != ir.ODCL || d.X != as.X {
+					return nil, nil, false
+				}
+			}
+			return f, as, true
+		}
+	}
+	return nil, nil, false
 }
 
 // countedLoop recognizes for i := lo; i < hi; i++ with a private int index.
 func countedLoop(loop *ir.ForStmt) (index *ir.Name, init *ir.AssignStmt, lo, hi int64) {
-	if loop.Label != nil || loop.DistinctVars || len(loop.Init()) != 1 {
+	return countedLoopWithInit(loop, nil)
+}
+
+func countedLoopWithInit(loop *ir.ForStmt, preInit *ir.AssignStmt) (index *ir.Name, init *ir.AssignStmt, lo, hi int64) {
+	if loop.Label != nil || loop.DistinctVars {
 		return
 	}
-	init, ok := loop.Init()[0].(*ir.AssignStmt)
-	if !ok || !init.Def || !ir.IsConst(init.Y, constant.Int) || len(init.Y.Init()) != 0 {
+	if len(loop.Init()) == 1 {
+		var ok bool
+		init, ok = loop.Init()[0].(*ir.AssignStmt)
+		if !ok {
+			return nil, nil, 0, 0
+		}
+	} else if len(loop.Init()) == 0 && preInit != nil {
+		init = preInit
+	} else {
+		return
+	}
+	if !init.Def || init.Y == nil || !ir.IsConst(init.Y, constant.Int) || len(init.Y.Init()) != 0 {
 		return nil, nil, 0, 0
 	}
-	index, ok = init.X.(*ir.Name)
+	index, ok := init.X.(*ir.Name)
 	if !ok || index.Class != ir.PAUTO || index.Addrtaken() || index.IsClosureVar() || index.Type().Kind() != types.TINT {
 		return nil, nil, 0, 0
 	}
@@ -53,7 +135,11 @@ func countedLoop(loop *ir.ForStmt) (index *ir.Name, init *ir.AssignStmt, lo, hi 
 	if !ok || cond.Op() != ir.OLT || cond.X != index || len(cond.Init()) != 0 || !ir.IsConst(cond.Y, constant.Int) || len(cond.Y.Init()) != 0 {
 		return nil, nil, 0, 0
 	}
-	post, ok := loop.Post.(*ir.AssignOpStmt)
+	postNode := loop.Post
+	if blk, ok := postNode.(*ir.BlockStmt); ok && len(blk.List) == 1 && len(blk.Init()) == 0 {
+		postNode = blk.List[0]
+	}
+	post, ok := postNode.(*ir.AssignOpStmt)
 	if !ok || len(post.Init()) != 0 || post.AsOp != ir.OADD || post.X != index || !ir.IsConst(post.Y, constant.Int) || len(post.Y.Init()) != 0 || ir.Int64Val(post.Y) != 1 {
 		return nil, nil, 0, 0
 	}
@@ -218,15 +304,16 @@ func cloneReorderFor2D(fn *ir.Func, outer, inner *ir.ForStmt, i, j *ir.Name, ilo
 }
 
 func reorderLoop(fn *ir.Func, outer *ir.ForStmt) ir.Node {
-	if len(outer.Body) != 1 {
-		return nil
-	}
-	inner, ok := outer.Body[0].(*ir.ForStmt)
+	return reorderLoopWithInit(fn, outer, nil)
+}
+
+func reorderLoopWithInit(fn *ir.Func, outer *ir.ForStmt, outerPreInit *ir.AssignStmt) ir.Node {
+	inner, innerPreInit, ok := extractLoopFromStmts(outer.Body)
 	if !ok {
 		return nil
 	}
-	i, iinit, ilo, ihi := countedLoop(outer)
-	j, jinit, jlo, jhi := countedLoop(inner)
+	i, iinit, ilo, ihi := countedLoopWithInit(outer, outerPreInit)
+	j, jinit, jlo, jhi := countedLoopWithInit(inner, innerPreInit)
 	if i == nil || j == nil || i == j {
 		return nil
 	}
@@ -234,6 +321,9 @@ func reorderLoop(fn *ir.Func, outer *ir.ForStmt) ir.Node {
 	// Try 3-nested matrix-multiply interchange + tiling before 2D interchange.
 	if rep := reorderMatmul(fn, outer, inner, i, ilo, ihi, j, jlo, jhi); rep != nil {
 		return rep
+	}
+	if outerPreInit != nil || innerPreInit != nil || len(outer.Body) != 1 {
+		return nil
 	}
 
 	orientations := make(map[*ir.Name]int)
@@ -345,13 +435,13 @@ func reorderLoop(fn *ir.Func, outer *ir.ForStmt) ir.Node {
 				if !writtenPtr[p] {
 					continue
 				}
+				pSize := p.Type().Elem().Size()
 				for bIdx, q := range ptrs {
 					if aIdx == bIdx || (bIdx < aIdx && writtenPtr[q]) {
 						continue
 					}
-					pPtr := typecheck.ConvNop(fn, p, types.Types[types.TUNSAFEPTR])
-					qPtr := typecheck.ConvNop(fn, q, types.Types[types.TUNSAFEPTR])
-					guard = appendCond(fn, pos, guard, typecheck.Expr(fn, ir.NewBinaryExpr(pos, ir.ONE, pPtr, qPtr)))
+					qSize := q.Type().Elem().Size()
+					guard = appendNonOverlapGuard(fn, pos, guard, p, pSize, q, qSize)
 				}
 			}
 		}
@@ -459,29 +549,139 @@ func matchMatmulProd(n ir.Node, i, j, k *ir.Name, elem *types.Type) (aRef, bRef 
 // into a cache-tiled (it, jt, kt, ii, kk, jj) loop with a[ii][kk] hoisted out
 // of the innermost jj loop. For fixed (ii, jj), updates still happen in strict
 // ascending kk order, preserving IEEE-754 floating-point semantics.
+func appendNonOverlapGuard(fn *ir.Func, pos src.XPos, guard, p ir.Node, pSize int64, q ir.Node, qSize int64) ir.Node {
+	if pSize <= 0 || qSize <= 0 {
+		return guard
+	}
+	pU := typecheck.ConvNop(fn, p, types.Types[types.TUNSAFEPTR])
+	qU := typecheck.ConvNop(fn, q, types.Types[types.TUNSAFEPTR])
+	pI := typecheck.ConvNop(fn, pU, types.Types[types.TUINTPTR])
+	qI := typecheck.ConvNop(fn, qU, types.Types[types.TUINTPTR])
+	dPQ := typecheck.Expr(fn, ir.NewBinaryExpr(pos, ir.OSUB, pI, qI))
+	dQP := typecheck.Expr(fn, ir.NewBinaryExpr(pos, ir.OSUB, qI, pI))
+	ok1 := typecheck.Expr(fn, ir.NewBinaryExpr(pos, ir.OGE, dPQ, ir.NewInt(pos, qSize)))
+	ok2 := typecheck.Expr(fn, ir.NewBinaryExpr(pos, ir.OGE, dQP, ir.NewInt(pos, pSize)))
+	disj := typecheck.Expr(fn, ir.NewLogicalExpr(pos, ir.OANDAND, ok1, ok2))
+	return appendCond(fn, pos, guard, disj)
+}
+
 func reorderMatmul(fn *ir.Func, outer, mid *ir.ForStmt, i *ir.Name, ilo, ihi int64, j *ir.Name, jlo, jhi int64) ir.Node {
 	var inner *ir.ForStmt
 	var sumVar *ir.Name
 	var zeroC bool
 	var cWriteStmt ir.Node
 
-	switch len(mid.Body) {
+	onlyDeclInit := func(s ir.Node, nm *ir.Name) bool {
+		for _, n := range s.Init() {
+			d, ok := n.(*ir.Decl)
+			if !ok || d.Op() != ir.ODCL || (nm != nil && d.X != nm) {
+				return false
+			}
+		}
+		return true
+	}
+
+	var nonDecls []ir.Node
+	declaredInMid := make(map[*ir.Name]bool)
+	for _, stmt := range mid.Body {
+		if d, ok := stmt.(*ir.Decl); ok {
+			if d.X == nil || d.X.Class != ir.PAUTO || d.X.Addrtaken() || d.X.IsClosureVar() {
+				return nil
+			}
+			declaredInMid[d.X] = true
+			continue
+		}
+		nonDecls = append(nonDecls, stmt)
+	}
+
+	var kPreInit *ir.AssignStmt
+	switch len(nonDecls) {
 	case 1:
 		var ok bool
-		inner, ok = mid.Body[0].(*ir.ForStmt)
+		inner, ok = nonDecls[0].(*ir.ForStmt)
 		if !ok {
 			return nil
 		}
-	case 3:
-		initSum, ok1 := mid.Body[0].(*ir.AssignStmt)
-		loopK, ok2 := mid.Body[1].(*ir.ForStmt)
-		writeC := mid.Body[2]
-		if !ok1 || !ok2 || len(initSum.Init()) != 0 || len(writeC.Init()) != 0 {
+	case 2:
+		if kInit, ok1 := nonDecls[0].(*ir.AssignStmt); ok1 {
+			loopK, ok2 := nonDecls[1].(*ir.ForStmt)
+			if !ok2 || !onlyDeclInit(kInit, nil) || len(loopK.Init()) != 0 {
+				return nil
+			}
+			kPreInit = kInit
+			inner = loopK
+		} else if loopK, ok1 := nonDecls[0].(*ir.ForStmt); ok1 {
+			writeC := nonDecls[1]
+			if len(writeC.Init()) != 0 {
+				return nil
+			}
+			var sv *ir.Name
+			switch cw := writeC.(type) {
+			case *ir.AssignStmt:
+				sv, _ = cw.Y.(*ir.Name)
+			case *ir.AssignOpStmt:
+				sv, _ = cw.Y.(*ir.Name)
+			}
+			if sv == nil || !declaredInMid[sv] {
+				return nil
+			}
+			inner = loopK
+			sumVar = sv
+			cWriteStmt = writeC
+		} else {
+			return nil
+		}
+	case 3, 4:
+		initSum, ok1 := nonDecls[0].(*ir.AssignStmt)
+		var loopK *ir.ForStmt
+		var ok2 bool
+		var writeC ir.Node
+		if len(nonDecls) == 3 {
+			loopK, ok2 = nonDecls[1].(*ir.ForStmt)
+			writeC = nonDecls[2]
+		} else {
+			kInit, okK := nonDecls[1].(*ir.AssignStmt)
+			loopK, ok2 = nonDecls[2].(*ir.ForStmt)
+			writeC = nonDecls[3]
+			if !okK || !onlyDeclInit(kInit, nil) || len(loopK.Init()) != 0 {
+				return nil
+			}
+			kPreInit = kInit
+		}
+		if !ok1 || !ok2 || len(writeC.Init()) != 0 {
 			return nil
 		}
 		sv, ok := initSum.X.(*ir.Name)
-		if !ok || sv.Class != ir.PAUTO || sv.Addrtaken() || sv.IsClosureVar() || !isScalarZeroConst(initSum.Y) {
+		if !ok || sv.Class != ir.PAUTO || sv.Addrtaken() || sv.IsClosureVar() || !onlyDeclInit(initSum, sv) {
 			return nil
+		}
+		if len(initSum.Init()) > 0 {
+			declaredInMid[sv] = true
+		}
+		if initSum.Y != nil && !isScalarZeroConst(initSum.Y) {
+			return nil
+		}
+		if !declaredInMid[sv] && !initSum.Def {
+			var usedOutside bool
+			var checkOutside func(n ir.Node) bool
+			checkOutside = func(n ir.Node) bool {
+				if n == mid {
+					return false
+				}
+				if nm, ok := n.(*ir.Name); ok && nm == sv {
+					usedOutside = true
+					return true
+				}
+				return false
+			}
+			for _, st := range fn.Body {
+				if ir.Any(st, checkOutside) {
+					break
+				}
+			}
+			if usedOutside {
+				return nil
+			}
 		}
 		inner = loopK
 		sumVar = sv
@@ -490,7 +690,7 @@ func reorderMatmul(fn *ir.Func, outer, mid *ir.ForStmt, i *ir.Name, ilo, ihi int
 		return nil
 	}
 
-	k, _, klo, khi := countedLoop(inner)
+	k, _, klo, khi := countedLoopWithInit(inner, kPreInit)
 	if k == nil || k == i || k == j || len(inner.Body) != 1 || len(inner.Body[0].Init()) != 0 {
 		return nil
 	}
@@ -592,6 +792,9 @@ func reorderMatmul(fn *ir.Func, outer, mid *ir.ForStmt, i *ir.Name, ilo, ihi int
 		khi > bRef.arrType.NumElem() || jhi > bRef.arrType.Elem().NumElem() {
 		return nil
 	}
+	if cRef.arrType.Size() <= 0 || aRef.arrType.Size() <= 0 || bRef.arrType.Size() <= 0 {
+		return nil
+	}
 	// Static distinctness against a and b. Note a == b (e.g. A*A) is valid.
 	if cRef.name == aRef.name || cRef.name == bRef.name {
 		return nil
@@ -599,130 +802,271 @@ func reorderMatmul(fn *ir.Func, outer, mid *ir.ForStmt, i *ir.Name, ilo, ihi int
 
 	pos := outer.Pos()
 	elemType := cRef.elem
-
-	var stmts ir.Nodes
-	if zeroC {
-		zi := typecheck.TempAt(pos, fn, i.Type())
-		zj := typecheck.TempAt(pos, fn, j.Type())
-		cZeroLhs := buildArray2DIndex(fn, pos, cRef.name, cRef.isPtr, zi, zj)
-		var zeroVal ir.Node
-		if elemType.IsFloat() {
-			zeroVal = ir.NewBasicLit(pos, elemType, constant.MakeFloat64(0))
-		} else {
-			zeroVal = ir.NewBasicLit(pos, elemType, constant.MakeInt64(0))
-		}
-		zAssign := typecheck.Stmt(fn, ir.NewAssignStmt(pos, cZeroLhs, zeroVal))
-		zInner := ir.NewForStmt(pos,
-			ir.NewAssignStmt(pos, zj, ir.NewInt(pos, jlo)),
-			ir.NewBinaryExpr(pos, ir.OLT, zj, ir.NewInt(pos, jhi)),
-			ir.NewAssignOpStmt(pos, ir.OADD, zj, ir.NewInt(pos, 1)),
-			[]ir.Node{zAssign}, false)
-		zOuter := ir.NewForStmt(pos,
-			ir.NewAssignStmt(pos, zi, ir.NewInt(pos, ilo)),
-			ir.NewBinaryExpr(pos, ir.OLT, zi, ir.NewInt(pos, ihi)),
-			ir.NewAssignOpStmt(pos, ir.OADD, zi, ir.NewInt(pos, 1)),
-			[]ir.Node{zInner}, false)
-		stmts.Append(typecheck.Stmt(fn, zOuter))
-	}
-
 	const tileSize = 32
 	useTile := ihi-ilo >= tileSize && jhi-jlo >= tileSize && khi-klo >= tileSize
 
-	ii := typecheck.TempAt(pos, fn, i.Type())
-	kk := typecheck.TempAt(pos, fn, k.Type())
-	jj := typecheck.TempAt(pos, fn, j.Type())
-	aik := typecheck.TempAt(pos, fn, elemType)
-
-	var iStart, iLimit ir.Node = ir.NewInt(pos, ilo), ir.NewInt(pos, ihi)
-	var jStart, jLimit ir.Node = ir.NewInt(pos, jlo), ir.NewInt(pos, jhi)
-	var kStart, kLimit ir.Node = ir.NewInt(pos, klo), ir.NewInt(pos, khi)
-
-	var it, jt, kt *ir.Name
-	var iEndInit, jEndInit, kEndInit ir.Node
+	var stmts ir.Nodes
 	if useTile {
+		sliceType := types.NewSlice(elemType)
+		tileArrType := types.NewArray(elemType, tileSize)
+		cRowType := types.NewPtr(cRef.arrType.Elem())
+		aRowType := types.NewPtr(aRef.arrType.Elem())
+		bRowType := types.NewPtr(bRef.arrType.Elem())
+
 		mkTileBounds := func(lo, hi int64) (tVar *ir.Name, endVar *ir.Name, endStmt ir.Node) {
 			tVar = typecheck.TempAt(pos, fn, i.Type())
 			endVar = typecheck.TempAt(pos, fn, i.Type())
 			add := typecheck.Expr(fn, ir.NewBinaryExpr(pos, ir.OADD, tVar, ir.NewInt(pos, tileSize)))
+			if (hi-lo)%tileSize == 0 {
+				endStmt = typecheck.Stmt(fn, ir.NewAssignStmt(pos, endVar, add))
+				return tVar, endVar, endStmt
+			}
 			hiLit := ir.NewBasicLit(pos, i.Type(), constant.MakeInt64(hi))
 			lim := ir.NewCallExpr(pos, ir.OMIN, nil, []ir.Node{add, hiLit})
 			endStmt = typecheck.Stmt(fn, ir.NewAssignStmt(pos, endVar, lim))
 			return tVar, endVar, endStmt
 		}
-		it, iLimit, iEndInit = mkTileBounds(ilo, ihi)
-		jt, jLimit, jEndInit = mkTileBounds(jlo, jhi)
-		kt, kLimit, kEndInit = mkTileBounds(klo, khi)
-		iStart, jStart, kStart = it, jt, kt
-	}
+		it, iLimit, iEndInit := mkTileBounds(ilo, ihi)
+		jt, jLimit, jEndInit := mkTileBounds(jlo, jhi)
 
-	cRowType := types.NewPtr(cRef.arrType.Elem())
-	bRowType := types.NewPtr(bRef.arrType.Elem())
-	cRow := typecheck.TempAt(pos, fn, cRowType)
-	bRow := typecheck.TempAt(pos, fn, bRowType)
+		jLenVar := typecheck.TempAt(pos, fn, j.Type())
+		var jLenExpr ir.Node
+		if (jhi-jlo)%tileSize == 0 {
+			jLenExpr = ir.NewInt(pos, tileSize)
+		} else {
+			jLenExpr = typecheck.Expr(fn, ir.NewBinaryExpr(pos, ir.OSUB, jLimit, jt))
+		}
+		jLenInit := typecheck.Stmt(fn, ir.NewAssignStmt(pos, jLenVar, jLenExpr))
 
-	var cBase ir.Node = cRef.name
-	if cRef.isPtr {
-		cBase = typecheck.Expr(fn, ir.NewStarExpr(pos, cRef.name))
-	}
-	cRowElem := typecheck.Expr(fn, ir.NewIndexExpr(pos, cBase, ii))
-	cRowAssign := typecheck.Stmt(fn, ir.NewAssignStmt(pos, cRow, typecheck.NodAddr(fn, cRowElem)))
+		ii := typecheck.TempAt(pos, fn, i.Type())
+		kk := typecheck.TempAt(pos, fn, k.Type())
+		cRow := typecheck.TempAt(pos, fn, cRowType)
+		aRow := typecheck.TempAt(pos, fn, aRowType)
+		cSlice := typecheck.TempAt(pos, fn, sliceType)
+		cBuf := typecheck.TempAt(pos, fn, tileArrType)
 
-	var bBase ir.Node = bRef.name
-	if bRef.isPtr {
-		bBase = typecheck.Expr(fn, ir.NewStarExpr(pos, bRef.name))
-	}
-	bRowElem := typecheck.Expr(fn, ir.NewIndexExpr(pos, bBase, kk))
-	bRowAssign := typecheck.Stmt(fn, ir.NewAssignStmt(pos, bRow, typecheck.NodAddr(fn, bRowElem)))
+		var cBase ir.Node = cRef.name
+		if cRef.isPtr {
+			cBase = typecheck.Expr(fn, ir.NewStarExpr(pos, cRef.name))
+		}
+		cRowElem := typecheck.Expr(fn, ir.NewIndexExpr(pos, cBase, ii))
+		cRowAssign := typecheck.Stmt(fn, ir.NewAssignStmt(pos, cRow, typecheck.NodAddr(fn, cRowElem)))
 
-	cRowDeref := typecheck.Expr(fn, ir.NewStarExpr(pos, cRow))
-	cIJ := typecheck.Expr(fn, ir.NewIndexExpr(pos, cRowDeref, jj))
-	bRowDeref := typecheck.Expr(fn, ir.NewStarExpr(pos, bRow))
-	bKJ := typecheck.Expr(fn, ir.NewIndexExpr(pos, bRowDeref, jj))
-	prod := typecheck.Expr(fn, ir.NewBinaryExpr(pos, ir.OMUL, aik, bKJ))
-	accStmt := typecheck.Stmt(fn, ir.NewAssignOpStmt(pos, ir.OADD, cIJ, prod))
+		var aBase ir.Node = aRef.name
+		if aRef.isPtr {
+			aBase = typecheck.Expr(fn, ir.NewStarExpr(pos, aRef.name))
+		}
+		aRowElem := typecheck.Expr(fn, ir.NewIndexExpr(pos, aBase, ii))
+		aRowAssign := typecheck.Stmt(fn, ir.NewAssignStmt(pos, aRow, typecheck.NodAddr(fn, aRowElem)))
 
-	jjLoop := ir.NewForStmt(pos,
-		ir.NewAssignStmt(pos, jj, jStart),
-		ir.NewBinaryExpr(pos, ir.OLT, jj, jLimit),
-		ir.NewAssignOpStmt(pos, ir.OADD, jj, ir.NewInt(pos, 1)),
-		[]ir.Node{accStmt}, false)
+		cRowDeref := typecheck.Expr(fn, ir.NewStarExpr(pos, cRow))
+		cSliceAssign := typecheck.Stmt(fn, ir.NewAssignStmt(pos, cSlice,
+			typecheck.Expr(fn, ir.NewSliceExpr(pos, ir.OSLICE, cRowDeref, jt, jLimit, nil))))
 
-	aIK := buildArray2DIndex(fn, pos, aRef.name, aRef.isPtr, ii, kk)
-	aikAssign := typecheck.Stmt(fn, ir.NewAssignStmt(pos, aik, aIK))
-	kkLoop := ir.NewForStmt(pos,
-		ir.NewAssignStmt(pos, kk, kStart),
-		ir.NewBinaryExpr(pos, ir.OLT, kk, kLimit),
-		ir.NewAssignOpStmt(pos, ir.OADD, kk, ir.NewInt(pos, 1)),
-		[]ir.Node{aikAssign, bRowAssign, jjLoop}, false)
+		var cBufInit ir.Node
+		if zeroC {
+			cBufInit = typecheck.Stmt(fn, ir.NewAssignStmt(pos, cBuf, nil))
+		} else {
+			lj := typecheck.TempAt(pos, fn, j.Type())
+			cBufInit = typecheck.Stmt(fn, ir.NewForStmt(pos,
+				ir.NewAssignStmt(pos, lj, ir.NewInt(pos, 0)),
+				ir.NewBinaryExpr(pos, ir.OLT, lj, jLenVar),
+				ir.NewAssignOpStmt(pos, ir.OADD, lj, ir.NewInt(pos, 1)),
+				[]ir.Node{typecheck.Stmt(fn, ir.NewAssignStmt(pos,
+					typecheck.Expr(fn, ir.NewIndexExpr(pos, cBuf, lj)),
+					typecheck.Expr(fn, ir.NewIndexExpr(pos, cSlice, lj))))}, false))
+		}
 
-	iiLoop := ir.NewForStmt(pos,
-		ir.NewAssignStmt(pos, ii, iStart),
-		ir.NewBinaryExpr(pos, ir.OLT, ii, iLimit),
-		ir.NewAssignOpStmt(pos, ir.OADD, ii, ir.NewInt(pos, 1)),
-		[]ir.Node{cRowAssign, kkLoop}, false)
+		// 4x k unrolled accumulation into cBuf[0:jLen].
+		var kkStmts []ir.Node
+		kkStmts = append(kkStmts, typecheck.Stmt(fn, ir.NewAssignStmt(pos, kk, ir.NewInt(pos, klo))))
 
-	var kernel ir.Node
-	if useTile {
-		ktLoop := ir.NewForStmt(pos,
-			ir.NewAssignStmt(pos, kt, ir.NewInt(pos, klo)),
-			ir.NewBinaryExpr(pos, ir.OLT, kt, ir.NewInt(pos, khi)),
-			ir.NewAssignOpStmt(pos, ir.OADD, kt, ir.NewInt(pos, tileSize)),
-			[]ir.Node{kEndInit, iiLoop}, false)
+		aVars := make([]*ir.Name, 4)
+		bSlices := make([]*ir.Name, 4)
+		var bBase ir.Node = bRef.name
+		if bRef.isPtr {
+			bBase = typecheck.Expr(fn, ir.NewStarExpr(pos, bRef.name))
+		}
+		aRowDeref := typecheck.Expr(fn, ir.NewStarExpr(pos, aRow))
+		var unroll4Body []ir.Node
+		for u := 0; u < 4; u++ {
+			aVars[u] = typecheck.TempAt(pos, fn, elemType)
+			bSlices[u] = typecheck.TempAt(pos, fn, sliceType)
+			var kIdx ir.Node = kk
+			if u > 0 {
+				kIdx = typecheck.Expr(fn, ir.NewBinaryExpr(pos, ir.OADD, kk, ir.NewInt(pos, int64(u))))
+			}
+			aExpr := typecheck.Expr(fn, ir.NewIndexExpr(pos, aRowDeref, kIdx))
+			unroll4Body = append(unroll4Body, typecheck.Stmt(fn, ir.NewAssignStmt(pos, aVars[u], aExpr)))
+
+			bRowPtr := typecheck.NodAddr(fn, typecheck.Expr(fn, ir.NewIndexExpr(pos, bBase, kIdx)))
+			bRowVar := typecheck.TempAt(pos, fn, bRowType)
+			unroll4Body = append(unroll4Body, typecheck.Stmt(fn, ir.NewAssignStmt(pos, bRowVar, bRowPtr)))
+			bRowDeref := typecheck.Expr(fn, ir.NewStarExpr(pos, bRowVar))
+			unroll4Body = append(unroll4Body, typecheck.Stmt(fn, ir.NewAssignStmt(pos, bSlices[u],
+				typecheck.Expr(fn, ir.NewSliceExpr(pos, ir.OSLICE, bRowDeref, jt, jLimit, nil)))))
+		}
+		uj := typecheck.TempAt(pos, fn, j.Type())
+		var accExpr ir.Node = typecheck.Expr(fn, ir.NewIndexExpr(pos, cBuf, uj))
+		for u := 0; u < 4; u++ {
+			bVal := typecheck.Expr(fn, ir.NewIndexExpr(pos, bSlices[u], uj))
+			term := typecheck.Expr(fn, ir.NewBinaryExpr(pos, ir.OMUL, aVars[u], bVal))
+			accExpr = typecheck.Expr(fn, ir.NewBinaryExpr(pos, ir.OADD, accExpr, term))
+		}
+		unroll4Assign := typecheck.Stmt(fn, ir.NewAssignStmt(pos,
+			typecheck.Expr(fn, ir.NewIndexExpr(pos, cBuf, uj)), accExpr))
+		unroll4JLoop := typecheck.Stmt(fn, ir.NewForStmt(pos,
+			ir.NewAssignStmt(pos, uj, ir.NewInt(pos, 0)),
+			ir.NewBinaryExpr(pos, ir.OLT, uj, jLenVar),
+			ir.NewAssignOpStmt(pos, ir.OADD, uj, ir.NewInt(pos, 1)),
+			[]ir.Node{unroll4Assign}, false))
+		unroll4Body = append(unroll4Body, unroll4JLoop)
+
+		kk4Cond := typecheck.Expr(fn, ir.NewBinaryExpr(pos, ir.OLT,
+			typecheck.Expr(fn, ir.NewBinaryExpr(pos, ir.OADD, kk, ir.NewInt(pos, 3))),
+			ir.NewInt(pos, khi)))
+		kk4Loop := typecheck.Stmt(fn, ir.NewForStmt(pos, nil, kk4Cond,
+			ir.NewAssignOpStmt(pos, ir.OADD, kk, ir.NewInt(pos, 4)), unroll4Body, false))
+		kkStmts = append(kkStmts, kk4Loop)
+
+		if (khi-klo)%4 != 0 {
+			aik := typecheck.TempAt(pos, fn, elemType)
+			bRowVar := typecheck.TempAt(pos, fn, bRowType)
+			bTailSlice := typecheck.TempAt(pos, fn, sliceType)
+			aTailExpr := typecheck.Expr(fn, ir.NewIndexExpr(pos, aRowDeref, kk))
+			bTailRowPtr := typecheck.NodAddr(fn, typecheck.Expr(fn, ir.NewIndexExpr(pos, bBase, kk)))
+			bTailDeref := typecheck.Expr(fn, ir.NewStarExpr(pos, bRowVar))
+
+			tj := typecheck.TempAt(pos, fn, j.Type())
+			tailProd := typecheck.Expr(fn, ir.NewBinaryExpr(pos, ir.OMUL, aik,
+				typecheck.Expr(fn, ir.NewIndexExpr(pos, bTailSlice, tj))))
+			tailAcc := typecheck.Stmt(fn, ir.NewAssignOpStmt(pos, ir.OADD,
+				typecheck.Expr(fn, ir.NewIndexExpr(pos, cBuf, tj)), tailProd))
+			tailJLoop := typecheck.Stmt(fn, ir.NewForStmt(pos,
+				ir.NewAssignStmt(pos, tj, ir.NewInt(pos, 0)),
+				ir.NewBinaryExpr(pos, ir.OLT, tj, jLenVar),
+				ir.NewAssignOpStmt(pos, ir.OADD, tj, ir.NewInt(pos, 1)),
+				[]ir.Node{tailAcc}, false))
+			kkTailLoop := typecheck.Stmt(fn, ir.NewForStmt(pos, nil,
+				ir.NewBinaryExpr(pos, ir.OLT, kk, ir.NewInt(pos, khi)),
+				ir.NewAssignOpStmt(pos, ir.OADD, kk, ir.NewInt(pos, 1)),
+				[]ir.Node{
+					typecheck.Stmt(fn, ir.NewAssignStmt(pos, aik, aTailExpr)),
+					typecheck.Stmt(fn, ir.NewAssignStmt(pos, bRowVar, bTailRowPtr)),
+					typecheck.Stmt(fn, ir.NewAssignStmt(pos, bTailSlice,
+						typecheck.Expr(fn, ir.NewSliceExpr(pos, ir.OSLICE, bTailDeref, jt, jLimit, nil)))),
+					tailJLoop,
+				}, false))
+			kkStmts = append(kkStmts, kkTailLoop)
+		}
+
+		sj := typecheck.TempAt(pos, fn, j.Type())
+		cStoreLoop := typecheck.Stmt(fn, ir.NewForStmt(pos,
+			ir.NewAssignStmt(pos, sj, ir.NewInt(pos, 0)),
+			ir.NewBinaryExpr(pos, ir.OLT, sj, jLenVar),
+			ir.NewAssignOpStmt(pos, ir.OADD, sj, ir.NewInt(pos, 1)),
+			[]ir.Node{typecheck.Stmt(fn, ir.NewAssignStmt(pos,
+				typecheck.Expr(fn, ir.NewIndexExpr(pos, cSlice, sj)),
+				typecheck.Expr(fn, ir.NewIndexExpr(pos, cBuf, sj))))}, false))
+
+		var iiBody []ir.Node
+		iiBody = append(iiBody, cRowAssign, aRowAssign, cSliceAssign, cBufInit)
+		iiBody = append(iiBody, kkStmts...)
+		iiBody = append(iiBody, cStoreLoop)
+
+		iiLoop := ir.NewForStmt(pos,
+			ir.NewAssignStmt(pos, ii, it),
+			ir.NewBinaryExpr(pos, ir.OLT, ii, iLimit),
+			ir.NewAssignOpStmt(pos, ir.OADD, ii, ir.NewInt(pos, 1)),
+			iiBody, false)
 		jtLoop := ir.NewForStmt(pos,
 			ir.NewAssignStmt(pos, jt, ir.NewInt(pos, jlo)),
 			ir.NewBinaryExpr(pos, ir.OLT, jt, ir.NewInt(pos, jhi)),
 			ir.NewAssignOpStmt(pos, ir.OADD, jt, ir.NewInt(pos, tileSize)),
-			[]ir.Node{jEndInit, ktLoop}, false)
+			[]ir.Node{jEndInit, jLenInit, iiLoop}, false)
 		itLoop := ir.NewForStmt(pos,
 			ir.NewAssignStmt(pos, it, ir.NewInt(pos, ilo)),
 			ir.NewBinaryExpr(pos, ir.OLT, it, ir.NewInt(pos, ihi)),
 			ir.NewAssignOpStmt(pos, ir.OADD, it, ir.NewInt(pos, tileSize)),
 			[]ir.Node{iEndInit, jtLoop}, false)
-		kernel = typecheck.Stmt(fn, itLoop)
+		stmts.Append(typecheck.Stmt(fn, itLoop))
 	} else {
-		kernel = typecheck.Stmt(fn, iiLoop)
+		if zeroC {
+			zi := typecheck.TempAt(pos, fn, i.Type())
+			zj := typecheck.TempAt(pos, fn, j.Type())
+			cZeroLhs := buildArray2DIndex(fn, pos, cRef.name, cRef.isPtr, zi, zj)
+			var zeroVal ir.Node
+			if elemType.IsFloat() {
+				zeroVal = ir.NewBasicLit(pos, elemType, constant.MakeFloat64(0))
+			} else {
+				zeroVal = ir.NewBasicLit(pos, elemType, constant.MakeInt64(0))
+			}
+			zAssign := typecheck.Stmt(fn, ir.NewAssignStmt(pos, cZeroLhs, zeroVal))
+			zInner := ir.NewForStmt(pos,
+				ir.NewAssignStmt(pos, zj, ir.NewInt(pos, jlo)),
+				ir.NewBinaryExpr(pos, ir.OLT, zj, ir.NewInt(pos, jhi)),
+				ir.NewAssignOpStmt(pos, ir.OADD, zj, ir.NewInt(pos, 1)),
+				[]ir.Node{zAssign}, false)
+			zOuter := ir.NewForStmt(pos,
+				ir.NewAssignStmt(pos, zi, ir.NewInt(pos, ilo)),
+				ir.NewBinaryExpr(pos, ir.OLT, zi, ir.NewInt(pos, ihi)),
+				ir.NewAssignOpStmt(pos, ir.OADD, zi, ir.NewInt(pos, 1)),
+				[]ir.Node{zInner}, false)
+			stmts.Append(typecheck.Stmt(fn, zOuter))
+		}
+
+		ii := typecheck.TempAt(pos, fn, i.Type())
+		kk := typecheck.TempAt(pos, fn, k.Type())
+		jj := typecheck.TempAt(pos, fn, j.Type())
+		aik := typecheck.TempAt(pos, fn, elemType)
+
+		cRowType := types.NewPtr(cRef.arrType.Elem())
+		bRowType := types.NewPtr(bRef.arrType.Elem())
+		cRow := typecheck.TempAt(pos, fn, cRowType)
+		bRow := typecheck.TempAt(pos, fn, bRowType)
+
+		var cBase ir.Node = cRef.name
+		if cRef.isPtr {
+			cBase = typecheck.Expr(fn, ir.NewStarExpr(pos, cRef.name))
+		}
+		cRowElem := typecheck.Expr(fn, ir.NewIndexExpr(pos, cBase, ii))
+		cRowAssign := typecheck.Stmt(fn, ir.NewAssignStmt(pos, cRow, typecheck.NodAddr(fn, cRowElem)))
+
+		var bBase ir.Node = bRef.name
+		if bRef.isPtr {
+			bBase = typecheck.Expr(fn, ir.NewStarExpr(pos, bRef.name))
+		}
+		bRowElem := typecheck.Expr(fn, ir.NewIndexExpr(pos, bBase, kk))
+		bRowAssign := typecheck.Stmt(fn, ir.NewAssignStmt(pos, bRow, typecheck.NodAddr(fn, bRowElem)))
+
+		cRowDeref := typecheck.Expr(fn, ir.NewStarExpr(pos, cRow))
+		cIJ := typecheck.Expr(fn, ir.NewIndexExpr(pos, cRowDeref, jj))
+		bRowDeref := typecheck.Expr(fn, ir.NewStarExpr(pos, bRow))
+		bKJ := typecheck.Expr(fn, ir.NewIndexExpr(pos, bRowDeref, jj))
+		prod := typecheck.Expr(fn, ir.NewBinaryExpr(pos, ir.OMUL, aik, bKJ))
+		accStmt := typecheck.Stmt(fn, ir.NewAssignOpStmt(pos, ir.OADD, cIJ, prod))
+
+		jjLoop := ir.NewForStmt(pos,
+			ir.NewAssignStmt(pos, jj, ir.NewInt(pos, jlo)),
+			ir.NewBinaryExpr(pos, ir.OLT, jj, ir.NewInt(pos, jhi)),
+			ir.NewAssignOpStmt(pos, ir.OADD, jj, ir.NewInt(pos, 1)),
+			[]ir.Node{accStmt}, false)
+
+		aIK := buildArray2DIndex(fn, pos, aRef.name, aRef.isPtr, ii, kk)
+		aikAssign := typecheck.Stmt(fn, ir.NewAssignStmt(pos, aik, aIK))
+		kkLoop := ir.NewForStmt(pos,
+			ir.NewAssignStmt(pos, kk, ir.NewInt(pos, klo)),
+			ir.NewBinaryExpr(pos, ir.OLT, kk, ir.NewInt(pos, khi)),
+			ir.NewAssignOpStmt(pos, ir.OADD, kk, ir.NewInt(pos, 1)),
+			[]ir.Node{aikAssign, bRowAssign, jjLoop}, false)
+
+		iiLoop := ir.NewForStmt(pos,
+			ir.NewAssignStmt(pos, ii, ir.NewInt(pos, ilo)),
+			ir.NewBinaryExpr(pos, ir.OLT, ii, ir.NewInt(pos, ihi)),
+			ir.NewAssignOpStmt(pos, ir.OADD, ii, ir.NewInt(pos, 1)),
+			[]ir.Node{cRowAssign, kkLoop}, false)
+		stmts.Append(typecheck.Stmt(fn, iiLoop))
 	}
-	stmts.Append(kernel)
 
 	var guard ir.Node
 	if cRef.isPtr {
@@ -735,14 +1079,10 @@ func reorderMatmul(fn *ir.Func, outer, mid *ir.ForStmt, i *ir.Name, ilo, ihi int
 		guard = appendCond(fn, pos, guard, typecheck.Expr(fn, ir.NewBinaryExpr(pos, ir.ONE, bRef.name, typecheck.NodNil())))
 	}
 	if cRef.isPtr && aRef.isPtr {
-		cU := typecheck.ConvNop(fn, cRef.name, types.Types[types.TUNSAFEPTR])
-		aU := typecheck.ConvNop(fn, aRef.name, types.Types[types.TUNSAFEPTR])
-		guard = appendCond(fn, pos, guard, typecheck.Expr(fn, ir.NewBinaryExpr(pos, ir.ONE, cU, aU)))
+		guard = appendNonOverlapGuard(fn, pos, guard, cRef.name, cRef.arrType.Size(), aRef.name, aRef.arrType.Size())
 	}
 	if cRef.isPtr && bRef.isPtr {
-		cU := typecheck.ConvNop(fn, cRef.name, types.Types[types.TUNSAFEPTR])
-		bU := typecheck.ConvNop(fn, bRef.name, types.Types[types.TUNSAFEPTR])
-		guard = appendCond(fn, pos, guard, typecheck.Expr(fn, ir.NewBinaryExpr(pos, ir.ONE, cU, bU)))
+		guard = appendNonOverlapGuard(fn, pos, guard, cRef.name, cRef.arrType.Size(), bRef.name, bRef.arrType.Size())
 	}
 
 	if base.Debug.LoopReorder != 0 {

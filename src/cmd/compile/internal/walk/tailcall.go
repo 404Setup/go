@@ -22,8 +22,11 @@ func (w *walkState) tailcallOptimize() {
 	if fn.HasDefer() || fn.NumDefers > 0 || fn.OClosure != nil || len(fn.ClosureVars) > 0 {
 		return
 	}
+	if fn.Wrapper() || fn.Dupok() {
+		return
+	}
 	ft := fn.Type()
-	if ft == nil || ft.IsVariadic() || ft.Recv() != nil {
+	if ft == nil || ft.IsVariadic() {
 		return
 	}
 
@@ -43,7 +46,14 @@ func (w *walkState) tailcallOptimize() {
 
 	label := w.autoLabel(".tailentry")
 	voidFunc := ft.NumResults() == 0
-	params := ft.Params()
+	var params []*types.Field
+	if recv := ft.Recv(); recv != nil {
+		params = make([]*types.Field, 0, 1+len(ft.Params()))
+		params = append(params, recv)
+		params = append(params, ft.Params()...)
+	} else {
+		params = ft.Params()
+	}
 
 	tc := &tailCallRewriter{
 		w:          w,
@@ -182,10 +192,20 @@ func isEmptyReturn(n ir.Node) bool {
 }
 
 func (tc *tailCallRewriter) isDirectSelfCall(call *ir.CallExpr) bool {
-	if call == nil || call.Op() != ir.OCALLFUNC || call.IsDDD || len(call.KeepAlive) != 0 {
+	if call == nil || call.Op() != ir.OCALLFUNC || call.IsDDD || len(call.KeepAlive) != 0 || call.Fun == nil {
 		return false
 	}
-	if call.Fun == nil || call.Fun.Op() != ir.ONAME || call.Fun != tc.fn.Nname {
+	var callee *ir.Name
+	switch call.Fun.Op() {
+	case ir.ONAME:
+		callee = call.Fun.(*ir.Name)
+	case ir.OMETHEXPR:
+		sel := call.Fun.(*ir.SelectorExpr)
+		if len(sel.Init()) == 0 {
+			callee = ir.MethodExprName(sel)
+		}
+	}
+	if callee == nil || callee != tc.fn.Nname {
 		return false
 	}
 	if len(call.Args) != len(tc.params) {

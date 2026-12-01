@@ -50,25 +50,37 @@ type versionedBoundCheck struct {
 }
 
 func decomposeIndOffset(v *ssa.Value, iv indVar) (off int64, ok bool) {
-	if v == iv.ind {
+	unwrapExt := func(x *ssa.Value) *ssa.Value {
+		if x.Op == ssaop.OpSignExt32to64 || x.Op == ssaop.OpZeroExt32to64 {
+			return x.Args[0]
+		}
+		return x
+	}
+	u := unwrapExt(v)
+	if u == iv.ind {
 		return 0, true
 	}
-	if v == iv.nxt {
-		switch v.Op {
+	if u == iv.nxt {
+		switch u.Op {
 		case ssaop.OpAdd64, ssaop.OpAdd32:
 			if iv.step >= 0 && iv.step <= 64 {
 				return iv.step, true
 			}
 		}
 	}
-	switch v.Op {
+	switch u.Op {
 	case ssaop.OpAdd64, ssaop.OpAdd32:
-		a, b := v.Args[0], v.Args[1]
-		if a == iv.ind && b.IsGenericIntConst() && b.AuxInt >= 0 && b.AuxInt <= 64 {
+		a, b := unwrapExt(u.Args[0]), unwrapExt(u.Args[1])
+		if a == iv.ind && b.IsGenericIntConst() && b.AuxInt >= -64 && b.AuxInt <= 64 {
 			return b.AuxInt, true
 		}
-		if b == iv.ind && a.IsGenericIntConst() && a.AuxInt >= 0 && a.AuxInt <= 64 {
+		if b == iv.ind && a.IsGenericIntConst() && a.AuxInt >= -64 && a.AuxInt <= 64 {
 			return a.AuxInt, true
+		}
+	case ssaop.OpSub64, ssaop.OpSub32:
+		a, b := unwrapExt(u.Args[0]), u.Args[1]
+		if a == iv.ind && b.IsGenericIntConst() && b.AuxInt >= -64 && b.AuxInt <= 64 {
+			return -b.AuxInt, true
 		}
 	}
 	return 0, false
@@ -146,24 +158,6 @@ func versionLoop(f *ssa.Func, iv indVar, budget *int, done map[*ssa.Block]bool) 
 		return false
 	}
 
-	// Verify initial lower bound can be proven >= 0.
-	needMinNonNegCheck := false
-	if iv.min.IsGenericIntConst() {
-		lo := iv.min.AuxInt
-		if iv.flags&indVarMinExc != 0 {
-			if lo >= maxSignedValue(iv.ind.Type) || lo+1 < 0 {
-				return false
-			}
-		} else if lo < 0 {
-			return false
-		}
-	} else {
-		if iv.flags&indVarMinExc != 0 {
-			return false
-		}
-		needMinNonNegCheck = true
-	}
-
 	// Collect single-entry loop body blocks; panic branches of bounds checks are tracked separately.
 	inside := map[*ssa.Block]bool{header: true}
 	panicSet := map[*ssa.Block]bool{}
@@ -171,6 +165,9 @@ func versionLoop(f *ssa.Func, iv indVar, budget *int, done map[*ssa.Block]bool) 
 	matched := make(map[*ssa.Block]versionedBoundCheck)
 	var orderedChecks []versionedBoundCheck
 	totalVals := 0
+	var boundSize int64
+	var minReqLo int64
+	var maxNeed int64
 
 	order := make([]int32, f.NumBlocks())
 	ssa.PostorderWithNumbering(f, order)
@@ -192,12 +189,25 @@ func versionLoop(f *ssa.Func, iv indVar, budget *int, done map[*ssa.Block]bool) 
 		if b != header && b.Kind == block.BlockIf && b.NumControls() == 1 && b.Controls[0] != nil {
 			ctrl := b.Controls[0]
 			if ctrl.Op == ssaop.OpIsInBounds || ctrl.Op == ssaop.OpIsSliceInBounds {
-				if ctrl.Uses != 1 || len(ctrl.Args) != 2 || ctrl.Args[0].Type.Size() != iv.ind.Type.Size() {
+				if ctrl.Uses != 1 || len(ctrl.Args) != 2 {
+					return false
+				}
+				idxSize := ctrl.Args[0].Type.Size()
+				bSize := ctrl.Args[1].Type.Size()
+				if idxSize != bSize || (idxSize != iv.ind.Type.Size() && !(iv.ind.Type.Size() == 4 && idxSize == 8 && f.Config.PtrSize == 8)) {
+					return false
+				}
+				if boundSize == 0 {
+					boundSize = bSize
+				} else if boundSize != bSize {
 					return false
 				}
 				off, ok := decomposeIndOffset(ctrl.Args[0], iv)
 				if !ok {
 					return false
+				}
+				if -off > minReqLo {
+					minReqLo = -off
 				}
 				bound := ctrl.Args[1]
 				pBlocks, ok := isPanicExitSubgraph(b.Succs[1].B, header, exitBlock, inside)
@@ -216,8 +226,8 @@ func versionLoop(f *ssa.Func, iv indVar, budget *int, done map[*ssa.Block]bool) 
 				if !isSlice {
 					need++
 				}
-				if need < -1 {
-					return false
+				if need > maxNeed {
+					maxNeed = need
 				}
 				vc := versionedBoundCheck{
 					block: b,
@@ -265,6 +275,24 @@ func versionLoop(f *ssa.Func, iv indVar, budget *int, done map[*ssa.Block]bool) 
 
 	if len(orderedChecks) == 0 || len(orderedChecks) > 8 {
 		return false
+	}
+
+	// Verify initial lower bound can be proven >= minReqLo (0 when all offsets >= 0).
+	needMinNonNegCheck := false
+	if iv.min.IsGenericIntConst() {
+		lo := iv.min.AuxInt
+		if iv.flags&indVarMinExc != 0 {
+			if lo >= maxSignedValue(iv.ind.Type) || lo+1 < minReqLo {
+				return false
+			}
+		} else if lo < minReqLo {
+			return false
+		}
+	} else {
+		if iv.flags&indVarMinExc != 0 {
+			return false
+		}
+		needMinNonNegCheck = true
 	}
 
 	// Verify header predecessors (one external entry, one internal backedge).
@@ -351,10 +379,18 @@ func versionLoop(f *ssa.Func, iv indVar, budget *int, done map[*ssa.Block]bool) 
 		}
 	}
 
-	// Select comparison ops for the induction variable width.
-	var leqS, leqU, subOp ssaop.Op
-	var intType, uintType *types.Type
+	// Select comparison ops for the bound width (64-bit if either iv.ind or bound is 64-bit).
+	cmp64 := boundSize == 8
+	var leqSInd, leqS, leqU, subOp ssaop.Op
+	var indIntType, intType, uintType *types.Type
 	if is64 {
+		leqSInd = ssaop.OpLeq64
+		indIntType = f.Config.Types.Int64
+	} else {
+		leqSInd = ssaop.OpLeq32
+		indIntType = f.Config.Types.Int32
+	}
+	if cmp64 {
 		leqS = ssaop.OpLeq64
 		leqU = ssaop.OpLeq64U
 		subOp = ssaop.OpSub64
@@ -368,6 +404,12 @@ func versionLoop(f *ssa.Func, iv indVar, budget *int, done map[*ssa.Block]bool) 
 		uintType = f.Config.Types.UInt32
 	}
 	makeIntConst := func(t *types.Type, c int64) *ssa.Value {
+		if cmp64 {
+			return f.ConstInt64(t, c)
+		}
+		return f.ConstInt32(t, int32(c))
+	}
+	makeIndConst := func(t *types.Type, c int64) *ssa.Value {
 		if is64 {
 			return f.ConstInt64(t, c)
 		}
@@ -383,6 +425,11 @@ func versionLoop(f *ssa.Func, iv indVar, budget *int, done map[*ssa.Block]bool) 
 	entryGate.Pos = header.Pos
 	slowPre := f.NewBlock(block.BlockPlain)
 	slowPre.Pos = header.Pos
+
+	maxVal := iv.max
+	if !is64 && cmp64 {
+		maxVal = entryGate.NewValue1(header.Pos, ssaop.OpSignExt32to64, intType, iv.max)
+	}
 
 	// Deduplicate identical (bound, need) checks and hoist any inside-loop SliceLen.
 	hoistedBounds := make(map[*ssa.Value]*ssa.Value)
@@ -408,9 +455,17 @@ func versionLoop(f *ssa.Func, iv indVar, budget *int, done map[*ssa.Block]bool) 
 	}
 
 	if needMinNonNegCheck {
+		reqLo := minReqLo
 		makeCheckBlock(func(cb *ssa.Block) *ssa.Value {
-			zero := makeIntConst(intType, 0)
-			return cb.NewValue2(header.Pos, leqS, boolType, zero, iv.min)
+			minReq := makeIndConst(indIntType, reqLo)
+			return cb.NewValue2(header.Pos, leqSInd, boolType, minReq, iv.min)
+		})
+	}
+	if !is64 && maxNeed > 0 {
+		maxSafe := maxSignedValue(iv.ind.Type) - maxNeed
+		makeCheckBlock(func(cb *ssa.Block) *ssa.Value {
+			lim := makeIndConst(indIntType, maxSafe)
+			return cb.NewValue2(header.Pos, leqSInd, boolType, iv.max, lim)
 		})
 	}
 
@@ -425,7 +480,7 @@ func versionLoop(f *ssa.Func, iv indVar, budget *int, done map[*ssa.Block]bool) 
 		b := resolveBound(vc)
 		effNeed := vc.need
 		if effNeed < 0 {
-			// Be conservatively sound for SliceInBounds with i < max (i <= bound):
+			// Be conservatively sound for SliceInBounds / negative offsets:
 			// checking max <= bound avoids MaxInt64+1 overflow corner cases.
 			effNeed = 0
 		}
@@ -446,7 +501,7 @@ func versionLoop(f *ssa.Func, iv indVar, budget *int, done map[*ssa.Block]bool) 
 		if effNeed == 0 {
 			bnd := b
 			makeCheckBlock(func(cb *ssa.Block) *ssa.Value {
-				return cb.NewValue2(header.Pos, leqU, boolType, iv.max, bnd)
+				return cb.NewValue2(header.Pos, leqU, boolType, maxVal, bnd)
 			})
 		} else {
 			// Guard uint(bound) >= uint(effNeed) before uint(max) <= uint(bound) - uint(effNeed).
@@ -459,7 +514,7 @@ func versionLoop(f *ssa.Func, iv indVar, budget *int, done map[*ssa.Block]bool) 
 			makeCheckBlock(func(cb *ssa.Block) *ssa.Value {
 				c := makeIntConst(uintType, req)
 				lim := cb.NewValue2(header.Pos, subOp, intType, bnd, c)
-				return cb.NewValue2(header.Pos, leqU, boolType, iv.max, lim)
+				return cb.NewValue2(header.Pos, leqU, boolType, maxVal, lim)
 			})
 		}
 	}

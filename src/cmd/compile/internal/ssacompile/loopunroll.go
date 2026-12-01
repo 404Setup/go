@@ -10,7 +10,46 @@ import (
 	"cmd/compile/internal/ssa/block"
 	"cmd/compile/internal/ssa/ssaop"
 	"cmd/compile/internal/types"
+	"internal/buildcfg"
 )
+
+func shouldDeferPartialForVec(f *ssa.Func, iv indVar) bool {
+	if !base.Flag.O3 || f.Config.Arch != "amd64" || f.Config.PtrSize != 8 ||
+		f.Config.SoftFloat || base.Flag.CompilingRuntime || base.Flag.Cfg.Instrumenting ||
+		!buildcfg.Experiment.SIMDStable {
+		return false
+	}
+	if iv.flags&(indVarDownward|indVarMinExc) != 0 || iv.step != 1 {
+		return false
+	}
+	header, cur := iv.ind.Block, iv.entry
+	for steps := 0; steps < 8; steps++ {
+		for _, v := range cur.Values {
+			if v.Op == ssaop.OpLoad || v.Op == ssaop.OpStore {
+				ptr := v.Args[0]
+				for p := 0; p < 4; p++ {
+					if ptr.Op == ssaop.OpNilCheck || ptr.Op == ssaop.OpOffPtr {
+						ptr = ptr.Args[0]
+						continue
+					}
+					break
+				}
+				if ptr.Op == ssaop.OpAddPtr {
+					return true
+				}
+			}
+		}
+		if cur.Kind != block.BlockPlain || len(cur.Succs) != 1 {
+			break
+		}
+		nxt := cur.Succs[0].B
+		if nxt == header {
+			break
+		}
+		cur = nxt
+	}
+	return false
+}
 
 // o2LoopUnroll removes loop control overhead and exposes constant indices to opt.
 func o2LoopUnroll(f *ssa.Func) {
@@ -19,7 +58,8 @@ func o2LoopUnroll(f *ssa.Func) {
 	}
 	changed := false
 	for _, iv := range findIndVar(f) {
-		if unrollLoop(f, iv) {
+		allowPartial := !shouldDeferPartialForVec(f, iv)
+		if unrollLoopOpt(f, iv, allowPartial) {
 			changed = true
 			continue
 		}
@@ -33,13 +73,17 @@ func o2LoopUnroll(f *ssa.Func) {
 }
 
 // o3LoopUnroll runs after loop versioning and vectorization under -o3 to unroll
-// remaining dynamic scalar loops and split associative reduction accumulators.
+// remaining constant-trip and dynamic scalar loops and split associative reduction accumulators.
 func o3LoopUnroll(f *ssa.Func) {
 	if !base.Flag.O3 {
 		return
 	}
 	changed := false
 	for _, iv := range findIndVar(f) {
+		if unrollLoopOpt(f, iv, true) {
+			changed = true
+			continue
+		}
 		if unrollDynamicLoop(f, iv, 4) {
 			changed = true
 		}
@@ -51,6 +95,10 @@ func o3LoopUnroll(f *ssa.Func) {
 }
 
 func unrollLoop(f *ssa.Func, iv indVar) bool {
+	return unrollLoopOpt(f, iv, true)
+}
+
+func unrollLoopOpt(f *ssa.Func, iv indVar, allowPartial bool) bool {
 	header, body := iv.ind.Block, iv.entry
 	if header.Kind != block.BlockIf || len(header.Preds) != 2 ||
 		len(body.Preds) != 1 || body.Preds[0].B != header {
@@ -116,6 +164,9 @@ func unrollLoop(f *ssa.Func, iv indVar) bool {
 	if full {
 		factor = trips
 	} else {
+		if !allowPartial {
+			return false
+		}
 		for factor > 1 && trips%factor != 0 {
 			factor /= 2
 		}

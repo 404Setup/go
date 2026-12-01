@@ -1578,6 +1578,33 @@ func (ft *factsTable) flowLimit(v *ssa.Value) {
 			l.Umax = max(l.Umax, l2.Umax)
 		}
 		ft.newLimit(v, l)
+	case ssaop.OpCondSelect:
+		if v.Type.IsInteger() && len(v.Args) == 3 {
+			lx := ft.limits[v.Args[0].ID]
+			ly := ft.limits[v.Args[1].ID]
+			l := ssa.Limit{
+				Min:  min(lx.Min, ly.Min),
+				Max:  max(lx.Max, ly.Max),
+				Umin: min(lx.Umin, ly.Umin),
+				Umax: max(lx.Umax, ly.Umax),
+			}
+			if _, _, dom, isMin, ok := condSelectMinMax(v); ok {
+				if dom == signed {
+					if isMin {
+						l.Max = min(lx.Max, ly.Max)
+					} else {
+						l.Min = max(lx.Min, ly.Min)
+					}
+				} else if dom == unsigned {
+					if isMin {
+						l.Umax = min(lx.Umax, ly.Umax)
+					} else {
+						l.Umin = max(lx.Umin, ly.Umin)
+					}
+				}
+			}
+			ft.newLimit(v, l)
+		}
 	}
 }
 
@@ -2171,6 +2198,8 @@ func (ft *factsTable) addValueFact(b *ssa.Block, v *ssa.Value) {
 		}
 	case ssaop.OpPhi:
 		addLocalFactsPhi(ft, v)
+	case ssaop.OpCondSelect:
+		addLocalFactsCondSelect(ft, v)
 	}
 }
 
@@ -2292,6 +2321,50 @@ func addLocalFactsPhi(ft *factsTable, v *ssa.Value) {
 	default:
 		return
 	}
+	var rel relation
+	if isMin {
+		rel = lt | eq
+	} else {
+		rel = gt | eq
+	}
+	ft.update(b, v, x, dom, rel)
+	ft.update(b, v, y, dom, rel)
+}
+
+func condSelectMinMax(v *ssa.Value) (x, y *ssa.Value, dom domain, isMin bool, ok bool) {
+	if len(v.Args) != 3 || !v.Type.IsInteger() {
+		return nil, nil, 0, false, false
+	}
+	x, y, c := v.Args[0], v.Args[1], v.Args[2]
+	if len(c.Args) != 2 {
+		return nil, nil, 0, false, false
+	}
+	if c.Args[0] == x && c.Args[1] == y {
+		isMin = true
+	} else if c.Args[0] == y && c.Args[1] == x {
+		isMin = false
+	} else {
+		return nil, nil, 0, false, false
+	}
+	switch c.Op {
+	case ssaop.OpLess64, ssaop.OpLess32, ssaop.OpLess16, ssaop.OpLess8,
+		ssaop.OpLeq64, ssaop.OpLeq32, ssaop.OpLeq16, ssaop.OpLeq8:
+		dom = signed
+	case ssaop.OpLess64U, ssaop.OpLess32U, ssaop.OpLess16U, ssaop.OpLess8U,
+		ssaop.OpLeq64U, ssaop.OpLeq32U, ssaop.OpLeq16U, ssaop.OpLeq8U:
+		dom = unsigned
+	default:
+		return nil, nil, 0, false, false
+	}
+	return x, y, dom, isMin, true
+}
+
+func addLocalFactsCondSelect(ft *factsTable, v *ssa.Value) {
+	x, y, dom, isMin, ok := condSelectMinMax(v)
+	if !ok {
+		return
+	}
+	b := v.Block
 	var rel relation
 	if isMin {
 		rel = lt | eq

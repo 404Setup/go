@@ -58,8 +58,11 @@ func featureLoad(c *ssa.Value) string {
 	}
 	if addr := c.Args[0]; addr.Op == ssaop.OpAddr && addr.Args[0].Op == ssaop.OpSB {
 		sym := addr.Aux.(*obj.LSym)
-		if sym.Name == "internal/cpu.X86HasAVX2" {
+		switch sym.Name {
+		case "internal/cpu.X86HasAVX2":
 			return "X86.HasAVX2"
+		case "internal/cpu.X86HasAVX2FMA":
+			return "X86.HasFMA"
 		}
 		return ""
 	}

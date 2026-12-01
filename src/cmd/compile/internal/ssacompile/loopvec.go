@@ -6,23 +6,26 @@ package ssacompile
 
 import (
 	"cmd/compile/internal/base"
+	"cmd/compile/internal/ir"
 	"cmd/compile/internal/ssa"
 	"cmd/compile/internal/ssa/block"
 	"cmd/compile/internal/ssa/ssaop"
 	"cmd/compile/internal/types"
 	"cmd/internal/obj"
 	"cmd/internal/src"
+	"internal/buildcfg"
 )
 
 // o3LoopVec auto-vectorizes clean counted upward loops with contiguous slice/array
 // accesses into 256-bit AVX2 loops on amd64 under -o3, guarded by a runtime
-// internal/cpu.X86HasAVX2 check (constant-folded away when GOAMD64>=v3),
+// internal/cpu.X86HasAVX2 (or X86HasAVX2FMA) check (constant-folded away when GOAMD64>=v3),
 // trip-count check, and buffer non-overlap check when stores are present.
 // Floating-point reductions are vectorized only under -fmth to preserve strict
 // IEEE-754 left-to-right addition order by default.
 func o3LoopVec(f *ssa.Func) {
 	if !base.Flag.O3 || f.Config.Arch != "amd64" || f.Config.PtrSize != 8 ||
-		f.Config.SoftFloat || base.Flag.CompilingRuntime || base.Flag.Cfg.Instrumenting {
+		f.Config.SoftFloat || base.Flag.CompilingRuntime || base.Flag.Cfg.Instrumenting ||
+		!buildcfg.Experiment.SIMDStable {
 		return
 	}
 	doneHeaders := make(map[*ssa.Block]bool)
@@ -49,24 +52,72 @@ type vecLinearAddr struct {
 }
 
 type vecReduction struct {
-	phi      *ssa.Value
-	initVal  *ssa.Value
-	update   *ssa.Value
-	otherArg *ssa.Value // arg of update that is NOT phi
-	scalarOp ssaop.Op
-	vecOp256 ssaop.Op
-	vecOp128 ssaop.Op
-	elemOp   ssaop.Op
-	isFloat  bool
-	elemSize int64
+	phi       *ssa.Value
+	initVal   *ssa.Value
+	update    *ssa.Value
+	otherArg  *ssa.Value // arg of update that is NOT phi
+	fmaMul    *ssa.Value // optional OpMul* arg folded via fmaOp
+	scalarOp  ssaop.Op
+	vecOp256  ssaop.Op
+	vecOp128  ssaop.Op
+	elemOp    ssaop.Op
+	fmaOp     ssaop.Op
+	initConst int64
+	isFloat   bool
+	elemSize  int64
+}
+
+func vecRootPtr(p *ssa.Value) *ssa.Value {
+	for i := 0; i < 8; i++ {
+		if p.Op == ssaop.OpOffPtr || p.Op == ssaop.OpAddPtr || p.Op == ssaop.OpNilCheck {
+			p = p.Args[0]
+			continue
+		}
+		break
+	}
+	return p
+}
+
+func knownDisjointPtrs(pa, pb *ssa.Value) bool {
+	ra := vecRootPtr(pa)
+	rb := vecRootPtr(pb)
+	if ra == rb {
+		return false
+	}
+	if ra.Op == ssaop.OpLocalAddr {
+		if rb.Op == ssaop.OpLocalAddr {
+			return ra.Aux != nil && rb.Aux != nil && ra.Aux != rb.Aux
+		}
+		if rb.Op == ssaop.OpAddr {
+			return true
+		}
+		if n, ok := ra.Aux.(*ir.Name); ok && !n.Addrtaken() {
+			return true
+		}
+	}
+	if rb.Op == ssaop.OpLocalAddr {
+		if ra.Op == ssaop.OpAddr {
+			return true
+		}
+		if n, ok := rb.Aux.(*ir.Name); ok && !n.Addrtaken() {
+			return true
+		}
+	}
+	if ra.Op == ssaop.OpAddr && rb.Op == ssaop.OpAddr {
+		return ra.Aux != nil && rb.Aux != nil && ra.Aux != rb.Aux
+	}
+	return false
 }
 
 func matchVecLinearAddr(ptr, ind *ssa.Value, elemSize int64, inside map[*ssa.Block]bool) (res vecLinearAddr, ok bool) {
 	cur := ptr
+	hadNilCheck := false
 	for i := 0; i < 4; i++ {
 		if cur.Op == ssaop.OpNilCheck && inside[cur.Block] {
 			if !inside[cur.Args[0].Block] {
 				res.nilPtrs = append(res.nilPtrs, cur.Args[0])
+			} else {
+				hadNilCheck = true
 			}
 			cur = cur.Args[0]
 			continue
@@ -85,6 +136,8 @@ func matchVecLinearAddr(ptr, ind *ssa.Value, elemSize int64, inside map[*ssa.Blo
 	for basePtr.Op == ssaop.OpNilCheck && inside[basePtr.Block] {
 		if !inside[basePtr.Args[0].Block] {
 			res.nilPtrs = append(res.nilPtrs, basePtr.Args[0])
+		} else {
+			hadNilCheck = true
 		}
 		basePtr = basePtr.Args[0]
 	}
@@ -93,11 +146,19 @@ func matchVecLinearAddr(ptr, ind *ssa.Value, elemSize int64, inside map[*ssa.Blo
 		basePtr = basePtr.Args[0]
 	}
 	if inside[basePtr.Block] {
+		if basePtr.Op != ssaop.OpLocalAddr || inside[basePtr.Args[0].Block] {
+			return res, false
+		}
+	}
+	if res.byteOff < -(1<<30) || res.byteOff > (1<<30) {
 		return res, false
 	}
 	idxExpr := cur.Args[1]
 	if !matchScaledIndex(idxExpr, ind, elemSize) {
 		return res, false
+	}
+	if hadNilCheck {
+		res.nilPtrs = append(res.nilPtrs, basePtr)
 	}
 	res.basePtr = basePtr
 	return res, true
@@ -222,36 +283,88 @@ func scalarToVec256Op(op ssaop.Op, elemSize int64, isFloat bool) (vec256 ssaop.O
 	return 0, false
 }
 
-func reductionOpsFor(op ssaop.Op, elemSize int64, isFloat bool) (vec256, vec128, elemOp ssaop.Op, ok bool) {
+func scalarToVec256UnaryOp(op ssaop.Op, elemSize int64, isFloat bool) (vec256 ssaop.Op, ok bool) {
+	if isFloat {
+		if elemSize == 8 && op == ssaop.OpSqrt {
+			return ssaop.OpSqrtFloat64x4, true
+		}
+		if elemSize == 4 && op == ssaop.OpSqrt32 {
+			return ssaop.OpSqrtFloat32x8, true
+		}
+	}
+	return 0, false
+}
+
+func scalarToVec256ConstShiftOp(op ssaop.Op, elemSize int64, isFloat bool) (vec256 ssaop.Op, ok bool) {
+	if isFloat {
+		return 0, false
+	}
+	switch elemSize {
+	case 8:
+		switch op {
+		case ssaop.OpLsh64x64, ssaop.OpLsh64x32, ssaop.OpLsh64x16, ssaop.OpLsh64x8:
+			return ssaop.OpShiftAllLeftInt64x4, true
+		case ssaop.OpRsh64Ux64, ssaop.OpRsh64Ux32, ssaop.OpRsh64Ux16, ssaop.OpRsh64Ux8:
+			return ssaop.OpShiftAllRightUint64x4, true
+		}
+	case 4:
+		switch op {
+		case ssaop.OpLsh32x64, ssaop.OpLsh32x32, ssaop.OpLsh32x16, ssaop.OpLsh32x8:
+			return ssaop.OpShiftAllLeftInt32x8, true
+		case ssaop.OpRsh32x64, ssaop.OpRsh32x32, ssaop.OpRsh32x16, ssaop.OpRsh32x8:
+			return ssaop.OpShiftAllRightInt32x8, true
+		case ssaop.OpRsh32Ux64, ssaop.OpRsh32Ux32, ssaop.OpRsh32Ux16, ssaop.OpRsh32Ux8:
+			return ssaop.OpShiftAllRightUint32x8, true
+		}
+	case 2:
+		switch op {
+		case ssaop.OpLsh16x64, ssaop.OpLsh16x32, ssaop.OpLsh16x16, ssaop.OpLsh16x8:
+			return ssaop.OpShiftAllLeftInt16x16, true
+		case ssaop.OpRsh16x64, ssaop.OpRsh16x32, ssaop.OpRsh16x16, ssaop.OpRsh16x8:
+			return ssaop.OpShiftAllRightInt16x16, true
+		case ssaop.OpRsh16Ux64, ssaop.OpRsh16Ux32, ssaop.OpRsh16Ux16, ssaop.OpRsh16Ux8:
+			return ssaop.OpShiftAllRightUint16x16, true
+		}
+	}
+	return 0, false
+}
+
+func reductionOpsFor(op ssaop.Op, elemSize int64, isFloat bool) (vec256, vec128, elemOp ssaop.Op, initConst int64, ok bool) {
 	if isFloat {
 		if elemSize == 8 && op == ssaop.OpAdd64F {
-			return ssaop.OpAddFloat64x4, ssaop.OpAddFloat64x2, ssaop.OpElemFloat64x2, true
+			return ssaop.OpAddFloat64x4, ssaop.OpAddFloat64x2, ssaop.OpElemFloat64x2, 0, true
 		}
 		if elemSize == 4 && op == ssaop.OpAdd32F {
-			return ssaop.OpAddFloat32x8, ssaop.OpAddFloat32x4, ssaop.OpElemFloat32x4, true
+			return ssaop.OpAddFloat32x8, ssaop.OpAddFloat32x4, ssaop.OpElemFloat32x4, 0, true
 		}
-		return 0, 0, 0, false
+		return 0, 0, 0, 0, false
 	}
 	if elemSize == 8 {
 		switch op {
 		case ssaop.OpAdd64:
-			return ssaop.OpAddInt64x4, ssaop.OpAddInt64x2, ssaop.OpElemInt64x2, true
+			return ssaop.OpAddInt64x4, ssaop.OpAddInt64x2, ssaop.OpElemInt64x2, 0, true
 		case ssaop.OpXor64:
-			return ssaop.OpXorInt64x4, ssaop.OpXorInt64x2, ssaop.OpElemInt64x2, true
+			return ssaop.OpXorInt64x4, ssaop.OpXorInt64x2, ssaop.OpElemInt64x2, 0, true
 		case ssaop.OpOr64:
-			return ssaop.OpOrInt64x4, ssaop.OpOrInt64x2, ssaop.OpElemInt64x2, true
+			return ssaop.OpOrInt64x4, ssaop.OpOrInt64x2, ssaop.OpElemInt64x2, 0, true
+		case ssaop.OpAnd64:
+			return ssaop.OpAndInt64x4, ssaop.OpAndInt64x2, ssaop.OpElemInt64x2, -1, true
 		}
 	} else if elemSize == 4 {
 		switch op {
 		case ssaop.OpAdd32:
-			return ssaop.OpAddInt32x8, ssaop.OpAddInt32x4, ssaop.OpElemInt32x4, true
+			return ssaop.OpAddInt32x8, ssaop.OpAddInt32x4, ssaop.OpElemInt32x4, 0, true
+		case ssaop.OpMul32:
+			return ssaop.OpMulInt32x8, ssaop.OpMulInt32x4, ssaop.OpElemInt32x4, 1, true
 		case ssaop.OpXor32:
-			return ssaop.OpXorInt32x8, ssaop.OpXorInt32x4, ssaop.OpElemInt32x4, true
+			return ssaop.OpXorInt32x8, ssaop.OpXorInt32x4, ssaop.OpElemInt32x4, 0, true
 		case ssaop.OpOr32:
-			return ssaop.OpOrInt32x8, ssaop.OpOrInt32x4, ssaop.OpElemInt32x4, true
+			return ssaop.OpOrInt32x8, ssaop.OpOrInt32x4, ssaop.OpElemInt32x4, 0, true
+		case ssaop.OpAnd32:
+			return ssaop.OpAndInt32x8, ssaop.OpAndInt32x4, ssaop.OpElemInt32x4, -1, true
 		}
 	}
-	return 0, 0, 0, false
+	return 0, 0, 0, 0, false
 }
 
 func emitBroadcast256(b *ssa.Block, f *ssa.Func, pos src.XPos, scalar *ssa.Value, elemSize int64, isFloat bool) *ssa.Value {
@@ -462,23 +575,46 @@ func vectorizeLoop(f *ssa.Func, iv indVar) bool {
 		if fl && !base.Flag.Fmth {
 			return false
 		}
-		v256, v128, eOp, ok := reductionOpsFor(upd.Op, sz, fl)
+		v256, v128, eOp, initC, ok := reductionOpsFor(upd.Op, sz, fl)
 		if !ok || !setKind(sz, fl) {
 			return false
 		}
 		reds = append(reds, vecReduction{
-			phi:      rp,
-			initVal:  rp.Args[entryIdx],
-			update:   upd,
-			otherArg: other,
-			scalarOp: upd.Op,
-			vecOp256: v256,
-			vecOp128: v128,
-			elemOp:   eOp,
-			isFloat:  fl,
-			elemSize: sz,
+			phi:       rp,
+			initVal:   rp.Args[entryIdx],
+			update:    upd,
+			otherArg:  other,
+			scalarOp:  upd.Op,
+			vecOp256:  v256,
+			vecOp128:  v128,
+			elemOp:    eOp,
+			initConst: initC,
+			isFloat:   fl,
+			elemSize:  sz,
 		})
 		redUpdateSet[upd] = true
+	}
+
+	fusedMul := make(map[*ssa.Value]bool)
+	usesFMA := false
+	for i := range reds {
+		r := &reds[i]
+		if r.isFloat && (r.scalarOp == ssaop.OpAdd64F || r.scalarOp == ssaop.OpAdd32F) &&
+			(base.Flag.Fmth || f.UseFMA(r.update)) {
+			mul := r.otherArg
+			if inside[mul.Block] && mul.Uses == 1 && !redUpdateSet[mul] &&
+				((r.elemSize == 8 && mul.Op == ssaop.OpMul64F) || (r.elemSize == 4 && mul.Op == ssaop.OpMul32F)) &&
+				mul.Type.IsFloat() && mul.Type.Size() == r.elemSize {
+				if r.elemSize == 8 {
+					r.fmaOp = ssaop.OpMulAddFloat64x4
+				} else {
+					r.fmaOp = ssaop.OpMulAddFloat32x8
+				}
+				r.fmaMul = mul
+				fusedMul[mul] = true
+				usesFMA = true
+			}
+		}
 	}
 
 	// Classify body operations and verify every value is either address/index plumbing
@@ -488,7 +624,10 @@ func vectorizeLoop(f *ssa.Func, iv indVar) bool {
 		opIgnore bodyOpKind = iota
 		opLoad
 		opStore
+		opUnaryArith
 		opArith
+		opConstShift
+		opFMA
 		opCmp
 		opSelect
 		opRedUpd
@@ -499,6 +638,13 @@ func vectorizeLoop(f *ssa.Func, iv indVar) bool {
 		addr vecLinearAddr
 		vOp  ssaop.Op
 	}
+	type vecFMA struct {
+		mul, other *ssa.Value
+		op         ssaop.Op
+	}
+	fmaInfo := make(map[*ssa.Value]vecFMA)
+	constShiftOp := make(map[*ssa.Value]ssaop.Op)
+	unaryOp := make(map[*ssa.Value]ssaop.Op)
 
 	var actions []bodyAction
 	var loads []vecLinearAddr
@@ -533,34 +679,6 @@ func vectorizeLoop(f *ssa.Func, iv indVar) bool {
 		return false
 	}
 
-	// Identify which values are only used for pointer/index computation (consumed by Load/Store/NilCheck/Ind).
-	usedInCompute := map[*ssa.Value]bool{}
-	for _, v := range bodyVals {
-		if redUpdateSet[v] {
-			usedInCompute[v] = true
-			continue
-		}
-		if v.Op == ssaop.OpStore {
-			usedInCompute[v] = true
-			if inside[v.Args[1].Block] {
-				usedInCompute[v.Args[1]] = true
-			}
-			continue
-		}
-		if v.Op == ssaop.OpLoad {
-			continue
-		}
-	}
-	// Walk backwards to determine whether an op is compute vs address-only.
-	isAddrVal := make(map[*ssa.Value]bool)
-	for _, v := range bodyVals {
-		if v == iv.nxt {
-			isAddrVal[v] = true
-		}
-		if v.Op == ssaop.OpNilCheck {
-			isAddrVal[v] = true
-		}
-	}
 	isScalarConst := func(v *ssa.Value) bool {
 		switch v.Op {
 		case ssaop.OpConst64, ssaop.OpConst32, ssaop.OpConst16, ssaop.OpConst8,
@@ -571,13 +689,23 @@ func vectorizeLoop(f *ssa.Func, iv indVar) bool {
 	}
 	isVecCondCmp := func(v *ssa.Value) bool {
 		if isFloat {
+			if elemSize == 8 {
+				return v.Op == ssaop.OpLess64F || v.Op == ssaop.OpLeq64F
+			}
+			if elemSize == 4 {
+				return v.Op == ssaop.OpLess32F || v.Op == ssaop.OpLeq32F
+			}
 			return false
 		}
-		if elemSize == 8 {
+		switch elemSize {
+		case 8:
 			return v.Op == ssaop.OpLess64 || v.Op == ssaop.OpLeq64
-		}
-		if elemSize == 4 {
+		case 4:
 			return v.Op == ssaop.OpLess32 || v.Op == ssaop.OpLeq32
+		case 2:
+			return v.Op == ssaop.OpLess16 || v.Op == ssaop.OpLeq16
+		case 1:
+			return v.Op == ssaop.OpLess8 || v.Op == ssaop.OpLeq8
 		}
 		return false
 	}
@@ -599,16 +727,63 @@ func vectorizeLoop(f *ssa.Func, iv indVar) bool {
 			vectorizedVal[v] = true
 			return true
 		}
-		if v.Op == ssaop.OpCondSelect && !isFloat && (elemSize == 8 || elemSize == 4) &&
-			v.Type.Size() == elemSize && len(v.Args) == 3 {
+		if v.Op == ssaop.OpCondSelect &&
+			((isFloat && (elemSize == 8 || elemSize == 4)) || (!isFloat && (elemSize == 8 || elemSize == 4 || elemSize == 2 || elemSize == 1))) &&
+			v.Type.IsFloat() == isFloat && v.Type.Size() == elemSize && len(v.Args) == 3 {
 			cond := v.Args[2]
 			if inside[cond.Block] && isVecCondCmp(cond) && len(cond.Args) == 2 &&
-				cond.Args[0].Type.Size() == elemSize && !cond.Args[0].Type.IsFloat() &&
-				cond.Args[1].Type.Size() == elemSize && !cond.Args[1].Type.IsFloat() {
+				cond.Args[0].Type.Size() == elemSize && cond.Args[0].Type.IsFloat() == isFloat &&
+				cond.Args[1].Type.Size() == elemSize && cond.Args[1].Type.IsFloat() == isFloat {
 				if markCompute(cond.Args[0]) && markCompute(cond.Args[1]) &&
 					markCompute(v.Args[0]) && markCompute(v.Args[1]) {
 					vectorizedVal[cond] = true
 					vectorizedVal[v] = true
+					return true
+				}
+			}
+		}
+		if isFloat && (elemSize == 8 || elemSize == 4) &&
+			((elemSize == 8 && v.Op == ssaop.OpAdd64F) || (elemSize == 4 && v.Op == ssaop.OpAdd32F)) &&
+			len(v.Args) == 2 && (base.Flag.Fmth || f.UseFMA(v)) {
+			mulOp := ssaop.OpMul64F
+			fmaOp := ssaop.OpMulAddFloat64x4
+			if elemSize == 4 {
+				mulOp = ssaop.OpMul32F
+				fmaOp = ssaop.OpMulAddFloat32x8
+			}
+			var mul, other *ssa.Value
+			if v.Args[0].Op == mulOp && inside[v.Args[0].Block] && v.Args[0].Uses == 1 && !redUpdateSet[v.Args[0]] {
+				mul, other = v.Args[0], v.Args[1]
+			} else if v.Args[1].Op == mulOp && inside[v.Args[1].Block] && v.Args[1].Uses == 1 && !redUpdateSet[v.Args[1]] {
+				mul, other = v.Args[1], v.Args[0]
+			}
+			if mul != nil && mul.Type.IsFloat() && mul.Type.Size() == elemSize &&
+				markCompute(mul.Args[0]) && markCompute(mul.Args[1]) && markCompute(other) {
+				vectorizedVal[mul] = true
+				vectorizedVal[v] = true
+				fusedMul[mul] = true
+				fmaInfo[v] = vecFMA{mul: mul, other: other, op: fmaOp}
+				usesFMA = true
+				return true
+			}
+		}
+		if len(v.Args) == 1 {
+			if vecOp, ok := scalarToVec256UnaryOp(v.Op, elemSize, isFloat); ok &&
+				v.Type.IsFloat() == isFloat && v.Type.Size() == elemSize {
+				if markCompute(v.Args[0]) {
+					vectorizedVal[v] = true
+					unaryOp[v] = vecOp
+					return true
+				}
+			}
+		}
+		if len(v.Args) == 2 && v.Args[1].IsGenericIntConst() {
+			if vecOp, ok := scalarToVec256ConstShiftOp(v.Op, elemSize, isFloat); ok &&
+				v.Type.IsFloat() == isFloat && v.Type.Size() == elemSize &&
+				v.Args[1].AuxInt >= 0 && v.Args[1].AuxInt < elemSize*8 {
+				if markCompute(v.Args[0]) {
+					vectorizedVal[v] = true
+					constShiftOp[v] = vecOp
 					return true
 				}
 			}
@@ -626,7 +801,12 @@ func vectorizeLoop(f *ssa.Func, iv indVar) bool {
 	}
 
 	for _, r := range reds {
-		if !markCompute(r.otherArg) {
+		if r.fmaOp != 0 {
+			if !markCompute(r.fmaMul.Args[0]) || !markCompute(r.fmaMul.Args[1]) {
+				return false
+			}
+			vectorizedVal[r.fmaMul] = true
+		} else if !markCompute(r.otherArg) {
 			return false
 		}
 	}
@@ -696,6 +876,21 @@ func vectorizeLoop(f *ssa.Func, iv indVar) bool {
 			continue
 		}
 		if vectorizedVal[v] {
+			if fusedMul[v] {
+				continue
+			}
+			if fi, ok := fmaInfo[v]; ok {
+				actions = append(actions, bodyAction{val: v, kind: opFMA, vOp: fi.op})
+				continue
+			}
+			if vecOp, ok := constShiftOp[v]; ok {
+				actions = append(actions, bodyAction{val: v, kind: opConstShift, vOp: vecOp})
+				continue
+			}
+			if vecOp, ok := unaryOp[v]; ok {
+				actions = append(actions, bodyAction{val: v, kind: opUnaryArith, vOp: vecOp})
+				continue
+			}
 			if isVecCondCmp(v) {
 				actions = append(actions, bodyAction{val: v, kind: opCmp})
 				continue
@@ -713,7 +908,7 @@ func vectorizeLoop(f *ssa.Func, iv indVar) bool {
 		}
 		// Must be pure address/index/nilcheck/const plumbing.
 		switch v.Op {
-		case ssaop.OpAddPtr, ssaop.OpOffPtr, ssaop.OpLsh64x64, ssaop.OpMul64,
+		case ssaop.OpAddPtr, ssaop.OpOffPtr, ssaop.OpLocalAddr, ssaop.OpLsh64x64, ssaop.OpMul64,
 			ssaop.OpSignExt32to64, ssaop.OpZeroExt32to64, ssaop.OpNilCheck,
 			ssaop.OpConst64, ssaop.OpConst32, ssaop.OpConst16, ssaop.OpConst8,
 			ssaop.OpConst64F, ssaop.OpConst32F, ssaop.OpConstBool:
@@ -738,9 +933,8 @@ func vectorizeLoop(f *ssa.Func, iv indVar) bool {
 		a, b vecLinearAddr
 	}
 	var aliasPairs []aliasPair
-	seenPair := make(map[[4]uintptr]bool)
 	addAliasPair := func(a, b vecLinearAddr) {
-		if a.basePtr == b.basePtr {
+		if a.basePtr == b.basePtr || knownDisjointPtrs(a.basePtr, b.basePtr) {
 			return
 		}
 		// If identical base + off, already safe.
@@ -752,7 +946,6 @@ func vectorizeLoop(f *ssa.Func, iv indVar) bool {
 		}
 		aliasPairs = append(aliasPairs, aliasPair{a: a, b: b})
 	}
-	_ = seenPair
 
 	for _, w := range stores {
 		for _, other := range stores {
@@ -772,7 +965,9 @@ func vectorizeLoop(f *ssa.Func, iv indVar) bool {
 	// Choose vector lane count W and unroll factor.
 	W := int64(32) / elemSize
 	unroll := int64(1)
-	if len(reds) > 0 && elemSize >= 4 {
+	if len(reds) == 1 && elemSize >= 4 && len(bodyVals) <= 24 {
+		unroll = 4
+	} else if elemSize >= 2 && len(bodyVals) <= 24 {
 		unroll = 2
 	}
 	vecStep := W * unroll
@@ -838,7 +1033,11 @@ func vectorizeLoop(f *ssa.Func, iv indVar) bool {
 	preB.Succs[preI] = ssa.Edge{B: vecGate, I: 0}
 	vecGate.Preds = []ssa.Edge{{B: preB, I: preI}}
 
-	avx2Sym := base.PkgLinksym("internal/cpu", "X86HasAVX2", obj.ABI0)
+	cpuSymName := "X86HasAVX2"
+	if usesFMA {
+		cpuSymName = "X86HasAVX2FMA"
+	}
+	avx2Sym := base.PkgLinksym("internal/cpu", cpuSymName, obj.ABI0)
 	avx2Addr := vecGate.NewValue1A(pos, ssaop.OpAddr, types.NewPtr(boolT), avx2Sym, sb)
 	avx2Val := vecGate.NewValue2(pos, ssaop.OpLoad, boolT, avx2Addr, entryMem)
 	vecCPUIf.SetControl(avx2Val)
@@ -888,11 +1087,29 @@ func vectorizeLoop(f *ssa.Func, iv indVar) bool {
 	trips := vecTripIf.NewValue2(pos, ssaop.OpSub64, uint64T, maxExcl64, lo64)
 	stepConst := f.ConstInt64(uint64T, vecStep)
 	hasVecTrips := vecTripIf.NewValue2(pos, ssaop.OpLeq64U, boolT, stepConst, trips)
+	if len(aliasPairs) > 0 && elemSize > 1 {
+		maxSafeTrips := f.ConstInt64(uint64T, int64(1)<<60)
+		safeTrips := vecTripIf.NewValue2(pos, ssaop.OpLeq64U, boolT, trips, maxSafeTrips)
+		hasVecTrips = vecTripIf.NewValue2(pos, ssaop.OpAndB, boolT, hasVecTrips, safeTrips)
+	}
 	vecTripIf.SetControl(hasVecTrips)
+
+	hoistedLocalPtrs := make(map[*ssa.Value]*ssa.Value)
+	resolveBasePtr := func(bp *ssa.Value) *ssa.Value {
+		if bp.Op == ssaop.OpLocalAddr && inside[bp.Block] {
+			if h := hoistedLocalPtrs[bp]; h != nil {
+				return h
+			}
+			h := vecGate.NewValue2A(pos, ssaop.OpLocalAddr, bp.Type, bp.Aux, bp.Args[0], entryMem)
+			hoistedLocalPtrs[bp] = h
+			return h
+		}
+		return bp
+	}
 
 	// Emit alias check blocks if any stores exist.
 	emitAddrStart := func(blk *ssa.Block, a vecLinearAddr) *ssa.Value {
-		ptr := a.basePtr
+		ptr := resolveBasePtr(a.basePtr)
 		if a.byteOff != 0 {
 			ptr = blk.NewValue1I(pos, ssaop.OpOffPtr, bytePtrT, a.byteOff, ptr)
 		}
@@ -1009,11 +1226,29 @@ func vectorizeLoop(f *ssa.Func, iv indVar) bool {
 	}
 
 	accVecPhis := make([][]*ssa.Value, len(reds))
-	for rIdx := range reds {
+	for rIdx, r := range reds {
+		initVec := zeroVec256
+		if r.initConst == 1 {
+			var c *ssa.Value
+			if elemSize == 8 {
+				c = f.ConstInt64(r.phi.Type, 1)
+			} else {
+				c = f.ConstInt32(r.phi.Type, 1)
+			}
+			initVec = emitBroadcast256(vecPre, f, pos, c, elemSize, false)
+		} else if r.initConst == -1 {
+			var c *ssa.Value
+			if elemSize == 8 {
+				c = f.ConstInt64(r.phi.Type, -1)
+			} else {
+				c = f.ConstInt32(r.phi.Type, -1)
+			}
+			initVec = emitBroadcast256(vecPre, f, pos, c, elemSize, false)
+		}
 		accVecPhis[rIdx] = make([]*ssa.Value, unroll)
 		for u := int64(0); u < unroll; u++ {
 			ap := vecHeader.NewValue0(pos, ssaop.OpPhi, types.TypeVec256)
-			ap.AddArg(zeroVec256)
+			ap.AddArg(initVec)
 			accVecPhis[rIdx][u] = ap
 		}
 	}
@@ -1064,7 +1299,7 @@ func vectorizeLoop(f *ssa.Func, iv indVar) bool {
 		chunkStartMem := curMem
 		valMap := make(map[*ssa.Value]*ssa.Value, len(actions))
 		emitChunkPtr := func(a vecLinearAddr) *ssa.Value {
-			p := vecBody.NewValue2(pos, ssaop.OpAddPtr, bytePtrT, a.basePtr, scaledVi64)
+			p := vecBody.NewValue2(pos, ssaop.OpAddPtr, bytePtrT, resolveBasePtr(a.basePtr), scaledVi64)
 			off := a.byteOff + u*32
 			if off != 0 {
 				p = vecBody.NewValue1I(pos, ssaop.OpOffPtr, bytePtrT, off, p)
@@ -1098,19 +1333,63 @@ func vectorizeLoop(f *ssa.Func, iv indVar) bool {
 				w := vecBody.NewValue2(v.Pos, ssaop.OpLoad, types.TypeVec256, p, m)
 				valMap[v] = w
 				return w
+			case opUnaryArith:
+				a0 := visit(v.Args[0])
+				w := vecBody.NewValue1(v.Pos, act.vOp, types.TypeVec256, a0)
+				valMap[v] = w
+				return w
 			case opArith:
 				a0 := visit(v.Args[0])
 				a1 := visit(v.Args[1])
 				w := vecBody.NewValue2(v.Pos, act.vOp, types.TypeVec256, a0, a1)
 				valMap[v] = w
 				return w
+			case opConstShift:
+				a0 := visit(v.Args[0])
+				sc := f.ConstInt64(uint64T, v.Args[1].AuxInt)
+				w := vecBody.NewValue2(v.Pos, act.vOp, types.TypeVec256, a0, sc)
+				valMap[v] = w
+				return w
+			case opFMA:
+				fi := fmaInfo[v]
+				a0 := visit(fi.mul.Args[0])
+				a1 := visit(fi.mul.Args[1])
+				a2 := visit(fi.other)
+				w := vecBody.NewValue3(v.Pos, act.vOp, types.TypeVec256, a0, a1, a2)
+				valMap[v] = w
+				return w
 			case opCmp:
-				gtOp := ssaop.OpGreaterInt64x4
-				if elemSize == 4 {
+				if isFloat {
+					var cmpOp ssaop.Op
+					switch v.Op {
+					case ssaop.OpLess64F:
+						cmpOp = ssaop.OpLessFloat64x4
+					case ssaop.OpLeq64F:
+						cmpOp = ssaop.OpLessEqualFloat64x4
+					case ssaop.OpLess32F:
+						cmpOp = ssaop.OpLessFloat32x8
+					case ssaop.OpLeq32F:
+						cmpOp = ssaop.OpLessEqualFloat32x8
+					}
+					a0 := visit(v.Args[0])
+					a1 := visit(v.Args[1])
+					w := vecBody.NewValue2(v.Pos, cmpOp, types.TypeVec256, a0, a1)
+					valMap[v] = w
+					return w
+				}
+				var gtOp ssaop.Op
+				switch elemSize {
+				case 8:
+					gtOp = ssaop.OpGreaterInt64x4
+				case 4:
 					gtOp = ssaop.OpGreaterInt32x8
+				case 2:
+					gtOp = ssaop.OpGreaterInt16x16
+				case 1:
+					gtOp = ssaop.OpGreaterInt8x32
 				}
 				var a0, a1 *ssa.Value
-				if v.Op == ssaop.OpLess64 || v.Op == ssaop.OpLess32 {
+				if v.Op == ssaop.OpLess64 || v.Op == ssaop.OpLess32 || v.Op == ssaop.OpLess16 || v.Op == ssaop.OpLess8 {
 					a0 = visit(v.Args[1])
 					a1 = visit(v.Args[0])
 				} else {
@@ -1124,12 +1403,22 @@ func vectorizeLoop(f *ssa.Func, iv indVar) bool {
 				tVal := visit(v.Args[0])
 				fVal := visit(v.Args[1])
 				mask := visit(v.Args[2])
-				if v.Args[2].Op == ssaop.OpLeq64 || v.Args[2].Op == ssaop.OpLeq32 {
-					tVal, fVal = fVal, tVal
+				if !isFloat {
+					switch v.Args[2].Op {
+					case ssaop.OpLeq64, ssaop.OpLeq32, ssaop.OpLeq16, ssaop.OpLeq8:
+						tVal, fVal = fVal, tVal
+					}
 				}
-				andOp, andNotOp, orOp := ssaop.OpAndInt64x4, ssaop.OpAndNotInt64x4, ssaop.OpOrInt64x4
-				if elemSize == 4 {
+				var andOp, andNotOp, orOp ssaop.Op
+				switch elemSize {
+				case 8:
+					andOp, andNotOp, orOp = ssaop.OpAndInt64x4, ssaop.OpAndNotInt64x4, ssaop.OpOrInt64x4
+				case 4:
 					andOp, andNotOp, orOp = ssaop.OpAndInt32x8, ssaop.OpAndNotInt32x8, ssaop.OpOrInt32x8
+				case 2:
+					andOp, andNotOp, orOp = ssaop.OpAndInt16x16, ssaop.OpAndNotInt16x16, ssaop.OpOrInt16x16
+				case 1:
+					andOp, andNotOp, orOp = ssaop.OpAndInt8x32, ssaop.OpAndNotInt8x32, ssaop.OpOrInt8x32
 				}
 				tPart := vecBody.NewValue2(v.Pos, andOp, types.TypeVec256, tVal, mask)
 				fPart := vecBody.NewValue2(v.Pos, andNotOp, types.TypeVec256, fVal, mask)
@@ -1166,8 +1455,14 @@ func vectorizeLoop(f *ssa.Func, iv indVar) bool {
 				v := act.val
 				rIdx := redIndexByUpd[v]
 				r := reds[rIdx]
-				term := visit(r.otherArg)
-				accNext[rIdx][u] = vecBody.NewValue2(v.Pos, r.vecOp256, types.TypeVec256, accVecPhis[rIdx][u], term)
+				if r.fmaOp != 0 {
+					a := visit(r.fmaMul.Args[0])
+					b := visit(r.fmaMul.Args[1])
+					accNext[rIdx][u] = vecBody.NewValue3(v.Pos, r.fmaOp, types.TypeVec256, a, b, accVecPhis[rIdx][u])
+				} else {
+					term := visit(r.otherArg)
+					accNext[rIdx][u] = vecBody.NewValue2(v.Pos, r.vecOp256, types.TypeVec256, accVecPhis[rIdx][u], term)
+				}
 			}
 		}
 	}
@@ -1198,10 +1493,19 @@ func vectorizeLoop(f *ssa.Func, iv indVar) bool {
 	lanes128 := int64(16) / elemSize
 	doneAccs := make([]*ssa.Value, len(reds))
 	for rIdx, r := range reds {
-		comb := accVecPhis[rIdx][0]
-		if unroll == 2 {
-			comb = vecDone.NewValue2(pos, r.vecOp256, types.TypeVec256, comb, accVecPhis[rIdx][1])
+		accs := make([]*ssa.Value, len(accVecPhis[rIdx]))
+		copy(accs, accVecPhis[rIdx])
+		for len(accs) > 1 {
+			nextAccs := make([]*ssa.Value, 0, (len(accs)+1)/2)
+			for i := 0; i+1 < len(accs); i += 2 {
+				nextAccs = append(nextAccs, vecDone.NewValue2(pos, r.vecOp256, types.TypeVec256, accs[i], accs[i+1]))
+			}
+			if len(accs)%2 == 1 {
+				nextAccs = append(nextAccs, accs[len(accs)-1])
+			}
+			accs = nextAccs
 		}
+		comb := accs[0]
 		lo128 := vecDone.NewValue1(pos, loOp, v128Type, comb)
 		hi128 := vecDone.NewValue1(pos, hiOp, v128Type, comb)
 		v128 := vecDone.NewValue2(pos, r.vecOp128, v128Type, lo128, hi128)
