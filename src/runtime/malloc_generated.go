@@ -76,7 +76,55 @@ func mallocgcSmallScanNoHeaderSC1(size uintptr, typ *_type, needzero bool) unsaf
 	}
 
 	if span.needzero != 0 {
-		memclrNoHeapPointers(x, elemsize)
+		if goarch.PtrSize == 8 && elemsize <= 80 {
+			switch elemsize {
+			case 8:
+				(*[1]uint64)(x)[0] = 0
+			case 16:
+				(*[2]uint64)(x)[0] = 0
+				(*[2]uint64)(x)[1] = 0
+			case 24:
+				(*[3]uint64)(x)[0] = 0
+				(*[3]uint64)(x)[1] = 0
+				(*[3]uint64)(x)[2] = 0
+			case 32:
+				(*[4]uint64)(x)[0] = 0
+				(*[4]uint64)(x)[1] = 0
+				(*[4]uint64)(x)[2] = 0
+				(*[4]uint64)(x)[3] = 0
+			case 48:
+				(*[6]uint64)(x)[0] = 0
+				(*[6]uint64)(x)[1] = 0
+				(*[6]uint64)(x)[2] = 0
+				(*[6]uint64)(x)[3] = 0
+				(*[6]uint64)(x)[4] = 0
+				(*[6]uint64)(x)[5] = 0
+			case 64:
+				(*[8]uint64)(x)[0] = 0
+				(*[8]uint64)(x)[1] = 0
+				(*[8]uint64)(x)[2] = 0
+				(*[8]uint64)(x)[3] = 0
+				(*[8]uint64)(x)[4] = 0
+				(*[8]uint64)(x)[5] = 0
+				(*[8]uint64)(x)[6] = 0
+				(*[8]uint64)(x)[7] = 0
+			case 80:
+				(*[10]uint64)(x)[0] = 0
+				(*[10]uint64)(x)[1] = 0
+				(*[10]uint64)(x)[2] = 0
+				(*[10]uint64)(x)[3] = 0
+				(*[10]uint64)(x)[4] = 0
+				(*[10]uint64)(x)[5] = 0
+				(*[10]uint64)(x)[6] = 0
+				(*[10]uint64)(x)[7] = 0
+				(*[10]uint64)(x)[8] = 0
+				(*[10]uint64)(x)[9] = 0
+			default:
+				memclrNoHeapPointers(x, elemsize)
+			}
+		} else {
+			memclrNoHeapPointers(x, elemsize)
+		}
 	}
 	if goarch.PtrSize == 8 && elemsize == 8 {
 
@@ -229,7 +277,55 @@ func mallocgcSmallScanNoHeaderSC2(size uintptr, typ *_type, needzero bool) unsaf
 	}
 
 	if span.needzero != 0 {
-		memclrNoHeapPointers(x, elemsize)
+		if goarch.PtrSize == 8 && elemsize <= 80 {
+			switch elemsize {
+			case 8:
+				(*[1]uint64)(x)[0] = 0
+			case 16:
+				(*[2]uint64)(x)[0] = 0
+				(*[2]uint64)(x)[1] = 0
+			case 24:
+				(*[3]uint64)(x)[0] = 0
+				(*[3]uint64)(x)[1] = 0
+				(*[3]uint64)(x)[2] = 0
+			case 32:
+				(*[4]uint64)(x)[0] = 0
+				(*[4]uint64)(x)[1] = 0
+				(*[4]uint64)(x)[2] = 0
+				(*[4]uint64)(x)[3] = 0
+			case 48:
+				(*[6]uint64)(x)[0] = 0
+				(*[6]uint64)(x)[1] = 0
+				(*[6]uint64)(x)[2] = 0
+				(*[6]uint64)(x)[3] = 0
+				(*[6]uint64)(x)[4] = 0
+				(*[6]uint64)(x)[5] = 0
+			case 64:
+				(*[8]uint64)(x)[0] = 0
+				(*[8]uint64)(x)[1] = 0
+				(*[8]uint64)(x)[2] = 0
+				(*[8]uint64)(x)[3] = 0
+				(*[8]uint64)(x)[4] = 0
+				(*[8]uint64)(x)[5] = 0
+				(*[8]uint64)(x)[6] = 0
+				(*[8]uint64)(x)[7] = 0
+			case 80:
+				(*[10]uint64)(x)[0] = 0
+				(*[10]uint64)(x)[1] = 0
+				(*[10]uint64)(x)[2] = 0
+				(*[10]uint64)(x)[3] = 0
+				(*[10]uint64)(x)[4] = 0
+				(*[10]uint64)(x)[5] = 0
+				(*[10]uint64)(x)[6] = 0
+				(*[10]uint64)(x)[7] = 0
+				(*[10]uint64)(x)[8] = 0
+				(*[10]uint64)(x)[9] = 0
+			default:
+				memclrNoHeapPointers(x, elemsize)
+			}
+		} else {
+			memclrNoHeapPointers(x, elemsize)
+		}
 	}
 	if goarch.PtrSize == 8 && elemsize == 8 {
 
@@ -382,7 +478,55 @@ func mallocgcSmallScanNoHeaderSC3(size uintptr, typ *_type, needzero bool) unsaf
 	}
 
 	if span.needzero != 0 {
-		memclrNoHeapPointers(x, elemsize)
+		if goarch.PtrSize == 8 && elemsize <= 80 {
+			switch elemsize {
+			case 8:
+				(*[1]uint64)(x)[0] = 0
+			case 16:
+				(*[2]uint64)(x)[0] = 0
+				(*[2]uint64)(x)[1] = 0
+			case 24:
+				(*[3]uint64)(x)[0] = 0
+				(*[3]uint64)(x)[1] = 0
+				(*[3]uint64)(x)[2] = 0
+			case 32:
+				(*[4]uint64)(x)[0] = 0
+				(*[4]uint64)(x)[1] = 0
+				(*[4]uint64)(x)[2] = 0
+				(*[4]uint64)(x)[3] = 0
+			case 48:
+				(*[6]uint64)(x)[0] = 0
+				(*[6]uint64)(x)[1] = 0
+				(*[6]uint64)(x)[2] = 0
+				(*[6]uint64)(x)[3] = 0
+				(*[6]uint64)(x)[4] = 0
+				(*[6]uint64)(x)[5] = 0
+			case 64:
+				(*[8]uint64)(x)[0] = 0
+				(*[8]uint64)(x)[1] = 0
+				(*[8]uint64)(x)[2] = 0
+				(*[8]uint64)(x)[3] = 0
+				(*[8]uint64)(x)[4] = 0
+				(*[8]uint64)(x)[5] = 0
+				(*[8]uint64)(x)[6] = 0
+				(*[8]uint64)(x)[7] = 0
+			case 80:
+				(*[10]uint64)(x)[0] = 0
+				(*[10]uint64)(x)[1] = 0
+				(*[10]uint64)(x)[2] = 0
+				(*[10]uint64)(x)[3] = 0
+				(*[10]uint64)(x)[4] = 0
+				(*[10]uint64)(x)[5] = 0
+				(*[10]uint64)(x)[6] = 0
+				(*[10]uint64)(x)[7] = 0
+				(*[10]uint64)(x)[8] = 0
+				(*[10]uint64)(x)[9] = 0
+			default:
+				memclrNoHeapPointers(x, elemsize)
+			}
+		} else {
+			memclrNoHeapPointers(x, elemsize)
+		}
 	}
 	if goarch.PtrSize == 8 && elemsize == 8 {
 
@@ -535,7 +679,55 @@ func mallocgcSmallScanNoHeaderSC4(size uintptr, typ *_type, needzero bool) unsaf
 	}
 
 	if span.needzero != 0 {
-		memclrNoHeapPointers(x, elemsize)
+		if goarch.PtrSize == 8 && elemsize <= 80 {
+			switch elemsize {
+			case 8:
+				(*[1]uint64)(x)[0] = 0
+			case 16:
+				(*[2]uint64)(x)[0] = 0
+				(*[2]uint64)(x)[1] = 0
+			case 24:
+				(*[3]uint64)(x)[0] = 0
+				(*[3]uint64)(x)[1] = 0
+				(*[3]uint64)(x)[2] = 0
+			case 32:
+				(*[4]uint64)(x)[0] = 0
+				(*[4]uint64)(x)[1] = 0
+				(*[4]uint64)(x)[2] = 0
+				(*[4]uint64)(x)[3] = 0
+			case 48:
+				(*[6]uint64)(x)[0] = 0
+				(*[6]uint64)(x)[1] = 0
+				(*[6]uint64)(x)[2] = 0
+				(*[6]uint64)(x)[3] = 0
+				(*[6]uint64)(x)[4] = 0
+				(*[6]uint64)(x)[5] = 0
+			case 64:
+				(*[8]uint64)(x)[0] = 0
+				(*[8]uint64)(x)[1] = 0
+				(*[8]uint64)(x)[2] = 0
+				(*[8]uint64)(x)[3] = 0
+				(*[8]uint64)(x)[4] = 0
+				(*[8]uint64)(x)[5] = 0
+				(*[8]uint64)(x)[6] = 0
+				(*[8]uint64)(x)[7] = 0
+			case 80:
+				(*[10]uint64)(x)[0] = 0
+				(*[10]uint64)(x)[1] = 0
+				(*[10]uint64)(x)[2] = 0
+				(*[10]uint64)(x)[3] = 0
+				(*[10]uint64)(x)[4] = 0
+				(*[10]uint64)(x)[5] = 0
+				(*[10]uint64)(x)[6] = 0
+				(*[10]uint64)(x)[7] = 0
+				(*[10]uint64)(x)[8] = 0
+				(*[10]uint64)(x)[9] = 0
+			default:
+				memclrNoHeapPointers(x, elemsize)
+			}
+		} else {
+			memclrNoHeapPointers(x, elemsize)
+		}
 	}
 	if goarch.PtrSize == 8 && elemsize == 8 {
 
@@ -688,7 +880,55 @@ func mallocgcSmallScanNoHeaderSC5(size uintptr, typ *_type, needzero bool) unsaf
 	}
 
 	if span.needzero != 0 {
-		memclrNoHeapPointers(x, elemsize)
+		if goarch.PtrSize == 8 && elemsize <= 80 {
+			switch elemsize {
+			case 8:
+				(*[1]uint64)(x)[0] = 0
+			case 16:
+				(*[2]uint64)(x)[0] = 0
+				(*[2]uint64)(x)[1] = 0
+			case 24:
+				(*[3]uint64)(x)[0] = 0
+				(*[3]uint64)(x)[1] = 0
+				(*[3]uint64)(x)[2] = 0
+			case 32:
+				(*[4]uint64)(x)[0] = 0
+				(*[4]uint64)(x)[1] = 0
+				(*[4]uint64)(x)[2] = 0
+				(*[4]uint64)(x)[3] = 0
+			case 48:
+				(*[6]uint64)(x)[0] = 0
+				(*[6]uint64)(x)[1] = 0
+				(*[6]uint64)(x)[2] = 0
+				(*[6]uint64)(x)[3] = 0
+				(*[6]uint64)(x)[4] = 0
+				(*[6]uint64)(x)[5] = 0
+			case 64:
+				(*[8]uint64)(x)[0] = 0
+				(*[8]uint64)(x)[1] = 0
+				(*[8]uint64)(x)[2] = 0
+				(*[8]uint64)(x)[3] = 0
+				(*[8]uint64)(x)[4] = 0
+				(*[8]uint64)(x)[5] = 0
+				(*[8]uint64)(x)[6] = 0
+				(*[8]uint64)(x)[7] = 0
+			case 80:
+				(*[10]uint64)(x)[0] = 0
+				(*[10]uint64)(x)[1] = 0
+				(*[10]uint64)(x)[2] = 0
+				(*[10]uint64)(x)[3] = 0
+				(*[10]uint64)(x)[4] = 0
+				(*[10]uint64)(x)[5] = 0
+				(*[10]uint64)(x)[6] = 0
+				(*[10]uint64)(x)[7] = 0
+				(*[10]uint64)(x)[8] = 0
+				(*[10]uint64)(x)[9] = 0
+			default:
+				memclrNoHeapPointers(x, elemsize)
+			}
+		} else {
+			memclrNoHeapPointers(x, elemsize)
+		}
 	}
 	if goarch.PtrSize == 8 && elemsize == 8 {
 
@@ -841,7 +1081,55 @@ func mallocgcSmallScanNoHeaderSC6(size uintptr, typ *_type, needzero bool) unsaf
 	}
 
 	if span.needzero != 0 {
-		memclrNoHeapPointers(x, elemsize)
+		if goarch.PtrSize == 8 && elemsize <= 80 {
+			switch elemsize {
+			case 8:
+				(*[1]uint64)(x)[0] = 0
+			case 16:
+				(*[2]uint64)(x)[0] = 0
+				(*[2]uint64)(x)[1] = 0
+			case 24:
+				(*[3]uint64)(x)[0] = 0
+				(*[3]uint64)(x)[1] = 0
+				(*[3]uint64)(x)[2] = 0
+			case 32:
+				(*[4]uint64)(x)[0] = 0
+				(*[4]uint64)(x)[1] = 0
+				(*[4]uint64)(x)[2] = 0
+				(*[4]uint64)(x)[3] = 0
+			case 48:
+				(*[6]uint64)(x)[0] = 0
+				(*[6]uint64)(x)[1] = 0
+				(*[6]uint64)(x)[2] = 0
+				(*[6]uint64)(x)[3] = 0
+				(*[6]uint64)(x)[4] = 0
+				(*[6]uint64)(x)[5] = 0
+			case 64:
+				(*[8]uint64)(x)[0] = 0
+				(*[8]uint64)(x)[1] = 0
+				(*[8]uint64)(x)[2] = 0
+				(*[8]uint64)(x)[3] = 0
+				(*[8]uint64)(x)[4] = 0
+				(*[8]uint64)(x)[5] = 0
+				(*[8]uint64)(x)[6] = 0
+				(*[8]uint64)(x)[7] = 0
+			case 80:
+				(*[10]uint64)(x)[0] = 0
+				(*[10]uint64)(x)[1] = 0
+				(*[10]uint64)(x)[2] = 0
+				(*[10]uint64)(x)[3] = 0
+				(*[10]uint64)(x)[4] = 0
+				(*[10]uint64)(x)[5] = 0
+				(*[10]uint64)(x)[6] = 0
+				(*[10]uint64)(x)[7] = 0
+				(*[10]uint64)(x)[8] = 0
+				(*[10]uint64)(x)[9] = 0
+			default:
+				memclrNoHeapPointers(x, elemsize)
+			}
+		} else {
+			memclrNoHeapPointers(x, elemsize)
+		}
 	}
 	if goarch.PtrSize == 8 && elemsize == 8 {
 
@@ -994,7 +1282,55 @@ func mallocgcSmallScanNoHeaderSC7(size uintptr, typ *_type, needzero bool) unsaf
 	}
 
 	if span.needzero != 0 {
-		memclrNoHeapPointers(x, elemsize)
+		if goarch.PtrSize == 8 && elemsize <= 80 {
+			switch elemsize {
+			case 8:
+				(*[1]uint64)(x)[0] = 0
+			case 16:
+				(*[2]uint64)(x)[0] = 0
+				(*[2]uint64)(x)[1] = 0
+			case 24:
+				(*[3]uint64)(x)[0] = 0
+				(*[3]uint64)(x)[1] = 0
+				(*[3]uint64)(x)[2] = 0
+			case 32:
+				(*[4]uint64)(x)[0] = 0
+				(*[4]uint64)(x)[1] = 0
+				(*[4]uint64)(x)[2] = 0
+				(*[4]uint64)(x)[3] = 0
+			case 48:
+				(*[6]uint64)(x)[0] = 0
+				(*[6]uint64)(x)[1] = 0
+				(*[6]uint64)(x)[2] = 0
+				(*[6]uint64)(x)[3] = 0
+				(*[6]uint64)(x)[4] = 0
+				(*[6]uint64)(x)[5] = 0
+			case 64:
+				(*[8]uint64)(x)[0] = 0
+				(*[8]uint64)(x)[1] = 0
+				(*[8]uint64)(x)[2] = 0
+				(*[8]uint64)(x)[3] = 0
+				(*[8]uint64)(x)[4] = 0
+				(*[8]uint64)(x)[5] = 0
+				(*[8]uint64)(x)[6] = 0
+				(*[8]uint64)(x)[7] = 0
+			case 80:
+				(*[10]uint64)(x)[0] = 0
+				(*[10]uint64)(x)[1] = 0
+				(*[10]uint64)(x)[2] = 0
+				(*[10]uint64)(x)[3] = 0
+				(*[10]uint64)(x)[4] = 0
+				(*[10]uint64)(x)[5] = 0
+				(*[10]uint64)(x)[6] = 0
+				(*[10]uint64)(x)[7] = 0
+				(*[10]uint64)(x)[8] = 0
+				(*[10]uint64)(x)[9] = 0
+			default:
+				memclrNoHeapPointers(x, elemsize)
+			}
+		} else {
+			memclrNoHeapPointers(x, elemsize)
+		}
 	}
 	if goarch.PtrSize == 8 && elemsize == 8 {
 
@@ -1264,7 +1600,55 @@ func mallocgcSmallNoScanSC2(size uintptr, typ *_type, needzero bool) unsafe.Poin
 	}
 
 	if needzero && span.needzero != 0 {
-		memclrNoHeapPointers(x, elemsize)
+		if goarch.PtrSize == 8 && elemsize <= 80 {
+			switch elemsize {
+			case 8:
+				(*[1]uint64)(x)[0] = 0
+			case 16:
+				(*[2]uint64)(x)[0] = 0
+				(*[2]uint64)(x)[1] = 0
+			case 24:
+				(*[3]uint64)(x)[0] = 0
+				(*[3]uint64)(x)[1] = 0
+				(*[3]uint64)(x)[2] = 0
+			case 32:
+				(*[4]uint64)(x)[0] = 0
+				(*[4]uint64)(x)[1] = 0
+				(*[4]uint64)(x)[2] = 0
+				(*[4]uint64)(x)[3] = 0
+			case 48:
+				(*[6]uint64)(x)[0] = 0
+				(*[6]uint64)(x)[1] = 0
+				(*[6]uint64)(x)[2] = 0
+				(*[6]uint64)(x)[3] = 0
+				(*[6]uint64)(x)[4] = 0
+				(*[6]uint64)(x)[5] = 0
+			case 64:
+				(*[8]uint64)(x)[0] = 0
+				(*[8]uint64)(x)[1] = 0
+				(*[8]uint64)(x)[2] = 0
+				(*[8]uint64)(x)[3] = 0
+				(*[8]uint64)(x)[4] = 0
+				(*[8]uint64)(x)[5] = 0
+				(*[8]uint64)(x)[6] = 0
+				(*[8]uint64)(x)[7] = 0
+			case 80:
+				(*[10]uint64)(x)[0] = 0
+				(*[10]uint64)(x)[1] = 0
+				(*[10]uint64)(x)[2] = 0
+				(*[10]uint64)(x)[3] = 0
+				(*[10]uint64)(x)[4] = 0
+				(*[10]uint64)(x)[5] = 0
+				(*[10]uint64)(x)[6] = 0
+				(*[10]uint64)(x)[7] = 0
+				(*[10]uint64)(x)[8] = 0
+				(*[10]uint64)(x)[9] = 0
+			default:
+				memclrNoHeapPointers(x, elemsize)
+			}
+		} else {
+			memclrNoHeapPointers(x, elemsize)
+		}
 	}
 
 	publicationBarrier()
@@ -1363,7 +1747,55 @@ func mallocgcSmallNoScanSC3(size uintptr, typ *_type, needzero bool) unsafe.Poin
 	}
 
 	if needzero && span.needzero != 0 {
-		memclrNoHeapPointers(x, elemsize)
+		if goarch.PtrSize == 8 && elemsize <= 80 {
+			switch elemsize {
+			case 8:
+				(*[1]uint64)(x)[0] = 0
+			case 16:
+				(*[2]uint64)(x)[0] = 0
+				(*[2]uint64)(x)[1] = 0
+			case 24:
+				(*[3]uint64)(x)[0] = 0
+				(*[3]uint64)(x)[1] = 0
+				(*[3]uint64)(x)[2] = 0
+			case 32:
+				(*[4]uint64)(x)[0] = 0
+				(*[4]uint64)(x)[1] = 0
+				(*[4]uint64)(x)[2] = 0
+				(*[4]uint64)(x)[3] = 0
+			case 48:
+				(*[6]uint64)(x)[0] = 0
+				(*[6]uint64)(x)[1] = 0
+				(*[6]uint64)(x)[2] = 0
+				(*[6]uint64)(x)[3] = 0
+				(*[6]uint64)(x)[4] = 0
+				(*[6]uint64)(x)[5] = 0
+			case 64:
+				(*[8]uint64)(x)[0] = 0
+				(*[8]uint64)(x)[1] = 0
+				(*[8]uint64)(x)[2] = 0
+				(*[8]uint64)(x)[3] = 0
+				(*[8]uint64)(x)[4] = 0
+				(*[8]uint64)(x)[5] = 0
+				(*[8]uint64)(x)[6] = 0
+				(*[8]uint64)(x)[7] = 0
+			case 80:
+				(*[10]uint64)(x)[0] = 0
+				(*[10]uint64)(x)[1] = 0
+				(*[10]uint64)(x)[2] = 0
+				(*[10]uint64)(x)[3] = 0
+				(*[10]uint64)(x)[4] = 0
+				(*[10]uint64)(x)[5] = 0
+				(*[10]uint64)(x)[6] = 0
+				(*[10]uint64)(x)[7] = 0
+				(*[10]uint64)(x)[8] = 0
+				(*[10]uint64)(x)[9] = 0
+			default:
+				memclrNoHeapPointers(x, elemsize)
+			}
+		} else {
+			memclrNoHeapPointers(x, elemsize)
+		}
 	}
 
 	publicationBarrier()
@@ -1462,7 +1894,55 @@ func mallocgcSmallNoScanSC4(size uintptr, typ *_type, needzero bool) unsafe.Poin
 	}
 
 	if needzero && span.needzero != 0 {
-		memclrNoHeapPointers(x, elemsize)
+		if goarch.PtrSize == 8 && elemsize <= 80 {
+			switch elemsize {
+			case 8:
+				(*[1]uint64)(x)[0] = 0
+			case 16:
+				(*[2]uint64)(x)[0] = 0
+				(*[2]uint64)(x)[1] = 0
+			case 24:
+				(*[3]uint64)(x)[0] = 0
+				(*[3]uint64)(x)[1] = 0
+				(*[3]uint64)(x)[2] = 0
+			case 32:
+				(*[4]uint64)(x)[0] = 0
+				(*[4]uint64)(x)[1] = 0
+				(*[4]uint64)(x)[2] = 0
+				(*[4]uint64)(x)[3] = 0
+			case 48:
+				(*[6]uint64)(x)[0] = 0
+				(*[6]uint64)(x)[1] = 0
+				(*[6]uint64)(x)[2] = 0
+				(*[6]uint64)(x)[3] = 0
+				(*[6]uint64)(x)[4] = 0
+				(*[6]uint64)(x)[5] = 0
+			case 64:
+				(*[8]uint64)(x)[0] = 0
+				(*[8]uint64)(x)[1] = 0
+				(*[8]uint64)(x)[2] = 0
+				(*[8]uint64)(x)[3] = 0
+				(*[8]uint64)(x)[4] = 0
+				(*[8]uint64)(x)[5] = 0
+				(*[8]uint64)(x)[6] = 0
+				(*[8]uint64)(x)[7] = 0
+			case 80:
+				(*[10]uint64)(x)[0] = 0
+				(*[10]uint64)(x)[1] = 0
+				(*[10]uint64)(x)[2] = 0
+				(*[10]uint64)(x)[3] = 0
+				(*[10]uint64)(x)[4] = 0
+				(*[10]uint64)(x)[5] = 0
+				(*[10]uint64)(x)[6] = 0
+				(*[10]uint64)(x)[7] = 0
+				(*[10]uint64)(x)[8] = 0
+				(*[10]uint64)(x)[9] = 0
+			default:
+				memclrNoHeapPointers(x, elemsize)
+			}
+		} else {
+			memclrNoHeapPointers(x, elemsize)
+		}
 	}
 
 	publicationBarrier()
@@ -1561,7 +2041,55 @@ func mallocgcSmallNoScanSC5(size uintptr, typ *_type, needzero bool) unsafe.Poin
 	}
 
 	if needzero && span.needzero != 0 {
-		memclrNoHeapPointers(x, elemsize)
+		if goarch.PtrSize == 8 && elemsize <= 80 {
+			switch elemsize {
+			case 8:
+				(*[1]uint64)(x)[0] = 0
+			case 16:
+				(*[2]uint64)(x)[0] = 0
+				(*[2]uint64)(x)[1] = 0
+			case 24:
+				(*[3]uint64)(x)[0] = 0
+				(*[3]uint64)(x)[1] = 0
+				(*[3]uint64)(x)[2] = 0
+			case 32:
+				(*[4]uint64)(x)[0] = 0
+				(*[4]uint64)(x)[1] = 0
+				(*[4]uint64)(x)[2] = 0
+				(*[4]uint64)(x)[3] = 0
+			case 48:
+				(*[6]uint64)(x)[0] = 0
+				(*[6]uint64)(x)[1] = 0
+				(*[6]uint64)(x)[2] = 0
+				(*[6]uint64)(x)[3] = 0
+				(*[6]uint64)(x)[4] = 0
+				(*[6]uint64)(x)[5] = 0
+			case 64:
+				(*[8]uint64)(x)[0] = 0
+				(*[8]uint64)(x)[1] = 0
+				(*[8]uint64)(x)[2] = 0
+				(*[8]uint64)(x)[3] = 0
+				(*[8]uint64)(x)[4] = 0
+				(*[8]uint64)(x)[5] = 0
+				(*[8]uint64)(x)[6] = 0
+				(*[8]uint64)(x)[7] = 0
+			case 80:
+				(*[10]uint64)(x)[0] = 0
+				(*[10]uint64)(x)[1] = 0
+				(*[10]uint64)(x)[2] = 0
+				(*[10]uint64)(x)[3] = 0
+				(*[10]uint64)(x)[4] = 0
+				(*[10]uint64)(x)[5] = 0
+				(*[10]uint64)(x)[6] = 0
+				(*[10]uint64)(x)[7] = 0
+				(*[10]uint64)(x)[8] = 0
+				(*[10]uint64)(x)[9] = 0
+			default:
+				memclrNoHeapPointers(x, elemsize)
+			}
+		} else {
+			memclrNoHeapPointers(x, elemsize)
+		}
 	}
 
 	publicationBarrier()
@@ -1660,7 +2188,55 @@ func mallocgcSmallNoScanSC6(size uintptr, typ *_type, needzero bool) unsafe.Poin
 	}
 
 	if needzero && span.needzero != 0 {
-		memclrNoHeapPointers(x, elemsize)
+		if goarch.PtrSize == 8 && elemsize <= 80 {
+			switch elemsize {
+			case 8:
+				(*[1]uint64)(x)[0] = 0
+			case 16:
+				(*[2]uint64)(x)[0] = 0
+				(*[2]uint64)(x)[1] = 0
+			case 24:
+				(*[3]uint64)(x)[0] = 0
+				(*[3]uint64)(x)[1] = 0
+				(*[3]uint64)(x)[2] = 0
+			case 32:
+				(*[4]uint64)(x)[0] = 0
+				(*[4]uint64)(x)[1] = 0
+				(*[4]uint64)(x)[2] = 0
+				(*[4]uint64)(x)[3] = 0
+			case 48:
+				(*[6]uint64)(x)[0] = 0
+				(*[6]uint64)(x)[1] = 0
+				(*[6]uint64)(x)[2] = 0
+				(*[6]uint64)(x)[3] = 0
+				(*[6]uint64)(x)[4] = 0
+				(*[6]uint64)(x)[5] = 0
+			case 64:
+				(*[8]uint64)(x)[0] = 0
+				(*[8]uint64)(x)[1] = 0
+				(*[8]uint64)(x)[2] = 0
+				(*[8]uint64)(x)[3] = 0
+				(*[8]uint64)(x)[4] = 0
+				(*[8]uint64)(x)[5] = 0
+				(*[8]uint64)(x)[6] = 0
+				(*[8]uint64)(x)[7] = 0
+			case 80:
+				(*[10]uint64)(x)[0] = 0
+				(*[10]uint64)(x)[1] = 0
+				(*[10]uint64)(x)[2] = 0
+				(*[10]uint64)(x)[3] = 0
+				(*[10]uint64)(x)[4] = 0
+				(*[10]uint64)(x)[5] = 0
+				(*[10]uint64)(x)[6] = 0
+				(*[10]uint64)(x)[7] = 0
+				(*[10]uint64)(x)[8] = 0
+				(*[10]uint64)(x)[9] = 0
+			default:
+				memclrNoHeapPointers(x, elemsize)
+			}
+		} else {
+			memclrNoHeapPointers(x, elemsize)
+		}
 	}
 
 	publicationBarrier()
@@ -1759,7 +2335,55 @@ func mallocgcSmallNoScanSC7(size uintptr, typ *_type, needzero bool) unsafe.Poin
 	}
 
 	if needzero && span.needzero != 0 {
-		memclrNoHeapPointers(x, elemsize)
+		if goarch.PtrSize == 8 && elemsize <= 80 {
+			switch elemsize {
+			case 8:
+				(*[1]uint64)(x)[0] = 0
+			case 16:
+				(*[2]uint64)(x)[0] = 0
+				(*[2]uint64)(x)[1] = 0
+			case 24:
+				(*[3]uint64)(x)[0] = 0
+				(*[3]uint64)(x)[1] = 0
+				(*[3]uint64)(x)[2] = 0
+			case 32:
+				(*[4]uint64)(x)[0] = 0
+				(*[4]uint64)(x)[1] = 0
+				(*[4]uint64)(x)[2] = 0
+				(*[4]uint64)(x)[3] = 0
+			case 48:
+				(*[6]uint64)(x)[0] = 0
+				(*[6]uint64)(x)[1] = 0
+				(*[6]uint64)(x)[2] = 0
+				(*[6]uint64)(x)[3] = 0
+				(*[6]uint64)(x)[4] = 0
+				(*[6]uint64)(x)[5] = 0
+			case 64:
+				(*[8]uint64)(x)[0] = 0
+				(*[8]uint64)(x)[1] = 0
+				(*[8]uint64)(x)[2] = 0
+				(*[8]uint64)(x)[3] = 0
+				(*[8]uint64)(x)[4] = 0
+				(*[8]uint64)(x)[5] = 0
+				(*[8]uint64)(x)[6] = 0
+				(*[8]uint64)(x)[7] = 0
+			case 80:
+				(*[10]uint64)(x)[0] = 0
+				(*[10]uint64)(x)[1] = 0
+				(*[10]uint64)(x)[2] = 0
+				(*[10]uint64)(x)[3] = 0
+				(*[10]uint64)(x)[4] = 0
+				(*[10]uint64)(x)[5] = 0
+				(*[10]uint64)(x)[6] = 0
+				(*[10]uint64)(x)[7] = 0
+				(*[10]uint64)(x)[8] = 0
+				(*[10]uint64)(x)[9] = 0
+			default:
+				memclrNoHeapPointers(x, elemsize)
+			}
+		} else {
+			memclrNoHeapPointers(x, elemsize)
+		}
 	}
 
 	publicationBarrier()
@@ -1998,7 +2622,55 @@ func mallocgcSmallScanSlowPath(size uintptr, typ *_type, needzero bool, spc span
 	}
 
 	if span.needzero != 0 {
-		memclrNoHeapPointers(x, elemsize)
+		if goarch.PtrSize == 8 && elemsize <= 80 {
+			switch elemsize {
+			case 8:
+				(*[1]uint64)(x)[0] = 0
+			case 16:
+				(*[2]uint64)(x)[0] = 0
+				(*[2]uint64)(x)[1] = 0
+			case 24:
+				(*[3]uint64)(x)[0] = 0
+				(*[3]uint64)(x)[1] = 0
+				(*[3]uint64)(x)[2] = 0
+			case 32:
+				(*[4]uint64)(x)[0] = 0
+				(*[4]uint64)(x)[1] = 0
+				(*[4]uint64)(x)[2] = 0
+				(*[4]uint64)(x)[3] = 0
+			case 48:
+				(*[6]uint64)(x)[0] = 0
+				(*[6]uint64)(x)[1] = 0
+				(*[6]uint64)(x)[2] = 0
+				(*[6]uint64)(x)[3] = 0
+				(*[6]uint64)(x)[4] = 0
+				(*[6]uint64)(x)[5] = 0
+			case 64:
+				(*[8]uint64)(x)[0] = 0
+				(*[8]uint64)(x)[1] = 0
+				(*[8]uint64)(x)[2] = 0
+				(*[8]uint64)(x)[3] = 0
+				(*[8]uint64)(x)[4] = 0
+				(*[8]uint64)(x)[5] = 0
+				(*[8]uint64)(x)[6] = 0
+				(*[8]uint64)(x)[7] = 0
+			case 80:
+				(*[10]uint64)(x)[0] = 0
+				(*[10]uint64)(x)[1] = 0
+				(*[10]uint64)(x)[2] = 0
+				(*[10]uint64)(x)[3] = 0
+				(*[10]uint64)(x)[4] = 0
+				(*[10]uint64)(x)[5] = 0
+				(*[10]uint64)(x)[6] = 0
+				(*[10]uint64)(x)[7] = 0
+				(*[10]uint64)(x)[8] = 0
+				(*[10]uint64)(x)[9] = 0
+			default:
+				memclrNoHeapPointers(x, elemsize)
+			}
+		} else {
+			memclrNoHeapPointers(x, elemsize)
+		}
 	}
 	if goarch.PtrSize == 8 && elemsize == 8 {
 
@@ -2185,7 +2857,55 @@ func mallocgcSmallNoScanSlowPath(size uintptr, typ *_type, needzero bool, spc sp
 	}
 
 	if needzero && span.needzero != 0 {
-		memclrNoHeapPointers(x, elemsize)
+		if goarch.PtrSize == 8 && elemsize <= 80 {
+			switch elemsize {
+			case 8:
+				(*[1]uint64)(x)[0] = 0
+			case 16:
+				(*[2]uint64)(x)[0] = 0
+				(*[2]uint64)(x)[1] = 0
+			case 24:
+				(*[3]uint64)(x)[0] = 0
+				(*[3]uint64)(x)[1] = 0
+				(*[3]uint64)(x)[2] = 0
+			case 32:
+				(*[4]uint64)(x)[0] = 0
+				(*[4]uint64)(x)[1] = 0
+				(*[4]uint64)(x)[2] = 0
+				(*[4]uint64)(x)[3] = 0
+			case 48:
+				(*[6]uint64)(x)[0] = 0
+				(*[6]uint64)(x)[1] = 0
+				(*[6]uint64)(x)[2] = 0
+				(*[6]uint64)(x)[3] = 0
+				(*[6]uint64)(x)[4] = 0
+				(*[6]uint64)(x)[5] = 0
+			case 64:
+				(*[8]uint64)(x)[0] = 0
+				(*[8]uint64)(x)[1] = 0
+				(*[8]uint64)(x)[2] = 0
+				(*[8]uint64)(x)[3] = 0
+				(*[8]uint64)(x)[4] = 0
+				(*[8]uint64)(x)[5] = 0
+				(*[8]uint64)(x)[6] = 0
+				(*[8]uint64)(x)[7] = 0
+			case 80:
+				(*[10]uint64)(x)[0] = 0
+				(*[10]uint64)(x)[1] = 0
+				(*[10]uint64)(x)[2] = 0
+				(*[10]uint64)(x)[3] = 0
+				(*[10]uint64)(x)[4] = 0
+				(*[10]uint64)(x)[5] = 0
+				(*[10]uint64)(x)[6] = 0
+				(*[10]uint64)(x)[7] = 0
+				(*[10]uint64)(x)[8] = 0
+				(*[10]uint64)(x)[9] = 0
+			default:
+				memclrNoHeapPointers(x, elemsize)
+			}
+		} else {
+			memclrNoHeapPointers(x, elemsize)
+		}
 	}
 
 	publicationBarrier()

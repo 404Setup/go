@@ -450,3 +450,139 @@ func BenchmarkSpanReclaimChurn(b *testing.B) {
 		}
 	}
 }
+
+var smallAllocSink any
+
+func TestSmallAllocReusedSpanZeroing(t *testing.T) {
+	type ptr8 struct{ p *byte }
+	type ptr16 struct {
+		p *byte
+		v uint64
+	}
+	type ptr32 struct {
+		p *byte
+		a [3]uint64
+	}
+	type ptr48 struct {
+		p *byte
+		a [5]uint64
+	}
+	type ptr64 struct {
+		p *byte
+		a [7]uint64
+	}
+	type ptr80 struct {
+		p *byte
+		a [9]uint64
+	}
+	type ptr96 struct {
+		p *byte
+		a [11]uint64
+	}
+
+	dirtyFill := func() {
+		const count = 512
+		for i := 0; i < count; i++ {
+			b8 := new([8]byte)
+			b16 := new([16]byte)
+			b24 := new([24]byte)
+			b32 := new([32]byte)
+			b40 := new([40]byte)
+			b48 := new([48]byte)
+			b56 := new([56]byte)
+			b64 := new([64]byte)
+			b72 := new([72]byte)
+			b80 := new([80]byte)
+			b96 := new([96]byte)
+			b112 := new([112]byte)
+			b128 := new([128]byte)
+			for _, sl := range [][]byte{
+				b8[:], b16[:], b24[:], b32[:], b40[:], b48[:], b56[:],
+				b64[:], b72[:], b80[:], b96[:], b112[:], b128[:],
+			} {
+				for j := range sl {
+					sl[j] = 0xA5
+				}
+			}
+			smallAllocSink = b128
+
+			var dummy byte = 1
+			p8 := &ptr8{p: &dummy}
+			p16 := &ptr16{p: &dummy, v: 0xDEADBEEF}
+			p32 := &ptr32{p: &dummy, a: [3]uint64{1, 2, 3}}
+			p48 := &ptr48{p: &dummy, a: [5]uint64{1, 2, 3, 4, 5}}
+			p64 := &ptr64{p: &dummy, a: [7]uint64{1, 2, 3, 4, 5, 6, 7}}
+			p80 := &ptr80{p: &dummy, a: [9]uint64{1, 2, 3, 4, 5, 6, 7, 8, 9}}
+			p96 := &ptr96{p: &dummy, a: [11]uint64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}}
+			smallAllocSink = p8
+			smallAllocSink = p16
+			smallAllocSink = p32
+			smallAllocSink = p48
+			smallAllocSink = p64
+			smallAllocSink = p80
+			smallAllocSink = p96
+		}
+		smallAllocSink = nil
+	}
+
+	checkZeroBytes := func(label string, b []byte) {
+		for i, v := range b {
+			if v != 0 {
+				t.Fatalf("%s[%d] = %#x, want 0", label, i, v)
+			}
+		}
+	}
+
+	for cycle := 0; cycle < 3; cycle++ {
+		dirtyFill()
+		runtime.GC()
+		runtime.GC()
+
+		for i := 0; i < 512; i++ {
+			b8 := new([8]byte)
+			b16 := new([16]byte)
+			b24 := new([24]byte)
+			b32 := new([32]byte)
+			b40 := new([40]byte)
+			b48 := new([48]byte)
+			b56 := new([56]byte)
+			b64 := new([64]byte)
+			b72 := new([72]byte)
+			b80 := new([80]byte)
+			b96 := new([96]byte)
+			b112 := new([112]byte)
+			b128 := new([128]byte)
+			smallAllocSink = b128
+
+			checkZeroBytes("b8", b8[:])
+			checkZeroBytes("b16", b16[:])
+			checkZeroBytes("b24", b24[:])
+			checkZeroBytes("b32", b32[:])
+			checkZeroBytes("b40", b40[:])
+			checkZeroBytes("b48", b48[:])
+			checkZeroBytes("b56", b56[:])
+			checkZeroBytes("b64", b64[:])
+			checkZeroBytes("b72", b72[:])
+			checkZeroBytes("b80", b80[:])
+			checkZeroBytes("b96", b96[:])
+			checkZeroBytes("b112", b112[:])
+			checkZeroBytes("b128", b128[:])
+
+			p8 := new(ptr8)
+			p16 := new(ptr16)
+			p32 := new(ptr32)
+			p48 := new(ptr48)
+			p64 := new(ptr64)
+			p80 := new(ptr80)
+			p96 := new(ptr96)
+			smallAllocSink = p96
+			if p8.p != nil || p16.p != nil || p16.v != 0 || p32.p != nil || p32.a != ([3]uint64{}) ||
+				p48.p != nil || p48.a != ([5]uint64{}) || p64.p != nil || p64.a != ([7]uint64{}) ||
+				p80.p != nil || p80.a != ([9]uint64{}) || p96.p != nil || p96.a != ([11]uint64{}) {
+				t.Fatalf("non-zero pointer-typed small allocation on cycle %d iter %d", cycle, i)
+			}
+		}
+		smallAllocSink = nil
+	}
+}
+
