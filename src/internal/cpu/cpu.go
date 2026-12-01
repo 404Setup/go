@@ -20,6 +20,10 @@ var CacheLineSize uintptr = CacheLinePadSize
 // from compiler-generated vectorized code.
 var X86HasAVX2 bool
 
+// X86HasAVX2FMA is a mirror of X86.HasAVX2 && X86.HasFMA for fast direct
+// loads from compiler-generated FMA-vectorized code.
+var X86HasAVX2FMA bool
+
 // The booleans in X86 contain the correspondingly named cpuid feature bit.
 // HasAVX and HasAVX2 are only set if the OS does support XMM and YMM registers
 // in addition to the cpuid feature bit being set.

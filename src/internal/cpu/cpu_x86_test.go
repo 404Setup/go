@@ -201,6 +201,9 @@ func TestDisableCascadeOption(t *testing.T) {
 		if X86HasAVX2 {
 			t.Errorf("X86HasAVX2 expected false, got true")
 		}
+		if X86HasAVX2FMA {
+			t.Errorf("X86HasAVX2FMA expected false, got true")
+		}
 		if X86.HasFMA {
 			t.Errorf("X86.HasFMA expected false, got true")
 		}
@@ -223,6 +226,9 @@ func TestDisableCascadeOption(t *testing.T) {
 		if X86HasAVX2 {
 			t.Errorf("X86HasAVX2 expected false, got true")
 		}
+		if X86HasAVX2FMA {
+			t.Errorf("X86HasAVX2FMA expected false, got true")
+		}
 		if X86.HasAVXVNNI {
 			t.Errorf("X86.HasAVXVNNI expected false, got true")
 		}
@@ -240,6 +246,9 @@ func TestDisableCascadeOption(t *testing.T) {
 func TestX86HasAVX2Matches(t *testing.T) {
 	if X86HasAVX2 != X86.HasAVX2 {
 		t.Fatalf("X86HasAVX2=%v != X86.HasAVX2=%v", X86HasAVX2, X86.HasAVX2)
+	}
+	if X86HasAVX2FMA != (X86.HasAVX2 && X86.HasFMA) {
+		t.Fatalf("X86HasAVX2FMA=%v != (%v && %v)", X86HasAVX2FMA, X86.HasAVX2, X86.HasFMA)
 	}
 }
 
