@@ -43,6 +43,11 @@ type clientConnPool struct {
 	idleTimer    *time.Timer
 	idleTimerSet bool
 
+	// Lazy readLoop promotion timer, fires after idle conns rest >20ms.
+	promoteTimer      *time.Timer
+	promoteTimerSet   bool
+	promoteTimerArmed atomic.Bool
+
 	// dirty is a list of pool entries which need to have their state reconciled.
 	// Pool state updates follow the following process:
 	//   - lock the pool
@@ -423,6 +428,11 @@ func (t *Transport) poolCloseIdleConnections() {
 	var toClose []*poolConn
 	t.withPoolLock(func() {
 		t.pool.closeIdle = true
+		if t.pool.promoteTimerSet && t.pool.promoteTimer != nil {
+			t.pool.promoteTimer.Stop()
+			t.pool.promoteTimerSet = false
+		}
+		t.pool.promoteTimerArmed.Store(false)
 		for pconn := range t.pool.lru.all() {
 			toClose = append(toClose, pconn)
 		}
@@ -636,6 +646,59 @@ func (t *Transport) poolIdleTimeout() {
 			t.pool.idleTimerSet = true
 		}
 	})
+}
+
+const directIdlePromoteDelay = 20 * time.Millisecond
+
+func (t *Transport) poolArmPromoteTimer() {
+	if t.pool.promoteTimerArmed.Load() {
+		return
+	}
+	t.pool.mu.Lock()
+	if !t.pool.promoteTimerSet && !t.pool.closeIdle && t.pool.lru.head != nil {
+		if t.pool.promoteTimer != nil {
+			t.pool.promoteTimer.Reset(directIdlePromoteDelay)
+		} else {
+			t.pool.promoteTimer = time.AfterFunc(directIdlePromoteDelay, t.poolPromoteIdleReadLoops)
+		}
+		t.pool.promoteTimerSet = true
+		t.pool.promoteTimerArmed.Store(true)
+	}
+	t.pool.mu.Unlock()
+}
+
+func (t *Transport) poolPromoteIdleReadLoops() {
+	t.pool.mu.Lock()
+	t.pool.promoteTimerSet = false
+	t.pool.promoteTimerArmed.Store(false)
+	if t.pool.closeIdle {
+		t.pool.mu.Unlock()
+		return
+	}
+	now := time.Now()
+	var needRearm bool
+	for pconn := range t.pool.lru.all() {
+		if pconn.state != poolConnIdle {
+			continue
+		}
+		if pc, ok := pconn.cc.(*persistConn); ok && !pc.readLoopStarted.Load() {
+			if !pconn.idleAt.IsZero() && now.Sub(pconn.idleAt) < directIdlePromoteDelay {
+				needRearm = true
+				break
+			}
+			pc.ensureReadLoop()
+		}
+	}
+	if needRearm {
+		if t.pool.promoteTimer != nil {
+			t.pool.promoteTimer.Reset(directIdlePromoteDelay)
+		} else {
+			t.pool.promoteTimer = time.AfterFunc(directIdlePromoteDelay, t.poolPromoteIdleReadLoops)
+		}
+		t.pool.promoteTimerSet = true
+		t.pool.promoteTimerArmed.Store(true)
+	}
+	t.pool.mu.Unlock()
 }
 
 // poolRemoveConn entirely removes pconn from the pool.

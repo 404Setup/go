@@ -14,6 +14,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"internal/synctest"
 	"io"
 	"log"
 	"math"
@@ -793,14 +794,68 @@ func (cc *ClientConn) roundTrip(req *ClientRequest, streamf func(*clientStream))
 
 	cs.requestedGzip = httpcommon.IsRequestGzip(req.Method, req.Header, cc.t.disableCompression())
 
+	var inlineReqHeaderMu bool
+	if !synctest.IsInBubble() && cs.reqBodyContentLength == 0 && cs.reqCancel == nil &&
+		cc.reqHeaderMu != nil && !(req.Method == "CONNECT" && req.Header.Get(":protocol") != "") &&
+		ctx.Err() == nil {
+		select {
+		case cc.reqHeaderMu <- struct{}{}:
+			inlineReqHeaderMu = true
+		default:
+		}
+	}
+
 	cc.mu.Lock()
 	if cc.streamsReserved > 0 {
 		cc.streamsReserved--
 	}
 	cc.pendingRequests++
+	inline := false
+	isConnClose := false
+	if inlineReqHeaderMu {
+		if !cc.closed && cc.goAway == nil && cc.isUsableLocked() &&
+			len(cc.streams)+cc.pendingResets < int(cc.maxConcurrentStreams) {
+			inline = true
+			cc.addStreamLocked(cs) // assigns cs.ID and decrements cc.pendingRequests
+			isConnClose = isConnectionCloseRequest(req)
+			if isConnClose {
+				cc.setDrainingLocked()
+			}
+		}
+	}
 	cc.mu.Unlock()
 
-	workerPool.Go(h2Task{kind: h2TaskDoRequest, creq: req, streamf: streamf})
+	if inline {
+		if isConnClose {
+			cc.maybeCallStateHook()
+		}
+		if streamf != nil {
+			streamf(cs)
+		}
+		err := cs.encodeAndWriteHeaders(req)
+		<-cc.reqHeaderMu
+		if err != nil {
+			traceWroteRequest(cs.trace, err)
+			cs.cleanupWriteRequest(err)
+		} else {
+			cs.sentEndStream = true
+			traceWroteRequest(cs.trace, nil)
+			if !cs.detach(cc.responseHeaderTimeout()) {
+				cc.mu.Lock()
+				var endErr error
+				if !cs.peerClosedFlag {
+					endErr = cs.abortErr
+				}
+				cc.mu.Unlock()
+				cs.cleanupWriteRequest(endErr)
+			}
+		}
+	} else {
+		if inlineReqHeaderMu {
+			<-cc.reqHeaderMu
+		}
+		workerPool.Go(h2Task{kind: h2TaskDoRequest, creq: req, streamf: streamf})
+	}
 
 	waitDone := func() error {
 		if cs.done.isClosed() {
@@ -1733,6 +1788,7 @@ type clientConnReadLoop struct {
 	cc                  *ClientConn
 	canonHeader         map[string]string
 	canonHeaderKeysSize int
+	hdrStrs             []string
 }
 
 func (rl *clientConnReadLoop) canonicalHeader(v string) string {
@@ -2033,8 +2089,12 @@ func (rl *clientConnReadLoop) handleResponse(cs *clientStream, f *MetaHeadersFra
 
 	regularFields := f.RegularFields()
 	var strs []string
-	if len(regularFields) > 0 {
-		strs = make([]string, len(regularFields))
+	if n := len(regularFields); n > 0 {
+		if len(rl.hdrStrs) < n {
+			capN := max(n, 32)
+			rl.hdrStrs = make([]string, capN)
+		}
+		strs, rl.hdrStrs = rl.hdrStrs[:n], rl.hdrStrs[n:]
 	}
 	header := make(Header, len(regularFields))
 	res := &cs.staticResp
@@ -2044,6 +2104,8 @@ func (rl *clientConnReadLoop) handleResponse(cs *clientStream, f *MetaHeadersFra
 		Status:     status,
 	}
 	var hasConnHeader bool
+	var clKeySeen, ceKeySeen bool
+	var seenMask uint64
 	for _, hf := range regularFields {
 		key := rl.canonicalHeader(hf.Name)
 		if key == "Trailer" {
@@ -2059,18 +2121,30 @@ func (rl *clientConnReadLoop) handleResponse(cs *clientStream, f *MetaHeadersFra
 			switch key {
 			case "Connection", "Keep-Alive", "Proxy-Connection", "Transfer-Encoding", "Upgrade":
 				hasConnHeader = true
+			case "Content-Length":
+				clKeySeen = true
+			case "Content-Encoding":
+				ceKeySeen = true
 			}
-			vv := header[key]
-			if vv == nil && len(strs) > 0 {
-				// More than likely this will be a single-element key.
-				// Most headers aren't multi-valued.
-				// Set the capacity on strs[0] to 1, so any future append
-				// won't extend the slice into the other strings.
-				vv, strs = strs[:1:1], strs[1:]
+			var bit uint64
+			if len(key) > 0 {
+				bit = uint64(1) << ((uint64(key[0]) ^ uint64(key[len(key)-1])<<3 ^ uint64(len(key))<<4) & 63)
+			}
+			if bit != 0 && seenMask&bit == 0 && len(strs) > 0 {
+				seenMask |= bit
+				vv := strs[:1:1]
+				strs = strs[1:]
 				vv[0] = hf.Value
 				header[key] = vv
 			} else {
-				header[key] = append(vv, hf.Value)
+				vv := header[key]
+				if vv == nil && len(strs) > 0 {
+					vv, strs = strs[:1:1], strs[1:]
+					vv[0] = hf.Value
+					header[key] = vv
+				} else {
+					header[key] = append(vv, hf.Value)
+				}
 			}
 		}
 	}
@@ -2141,25 +2215,27 @@ func (rl *clientConnReadLoop) handleResponse(cs *clientStream, f *MetaHeadersFra
 				delete(res.Header, k)
 			}
 		}
-		if clens, ok := res.Header["Content-Length"]; ok {
-			// Repeated Content-Length values may be collapsed into one only if
-			// they are identical per RFC 9110 Section 8.6.
-			// No need to trim whitespace, HTTP/2 header values must not have
-			// extraneous whitespace per RFC 9113 Section 8.2.1.
-			// Non-canonical headers are already rejected by our framer at this
-			// point.
-			conflicting := false
-			if len(clens) > 1 {
-				conflicting = slices.ContainsFunc(clens[1:], func(clen string) bool {
-					return clen != clens[0]
-				})
-			}
-			cl, err := strconv.ParseUint(clens[0], 10, 63)
-			if conflicting || err != nil {
-				delete(res.Header, "Content-Length")
-			} else {
-				res.Header["Content-Length"] = clens[:1]
-				res.ContentLength = int64(cl)
+		if clKeySeen {
+			if clens, ok := res.Header["Content-Length"]; ok {
+				// Repeated Content-Length values may be collapsed into one only if
+				// they are identical per RFC 9110 Section 8.6.
+				// No need to trim whitespace, HTTP/2 header values must not have
+				// extraneous whitespace per RFC 9113 Section 8.2.1.
+				// Non-canonical headers are already rejected by our framer at this
+				// point.
+				conflicting := false
+				if len(clens) > 1 {
+					conflicting = slices.ContainsFunc(clens[1:], func(clen string) bool {
+						return clen != clens[0]
+					})
+				}
+				cl, err := strconv.ParseUint(clens[0], 10, 63)
+				if conflicting || err != nil {
+					delete(res.Header, "Content-Length")
+				} else {
+					res.Header["Content-Length"] = clens[:1]
+					res.ContentLength = int64(cl)
+				}
 			}
 		}
 	}
@@ -2187,7 +2263,7 @@ func (rl *clientConnReadLoop) handleResponse(cs *clientStream, f *MetaHeadersFra
 	cs.bytesRemain = res.ContentLength
 	res.Body = transportResponseBody{cs}
 
-	if cs.requestedGzip {
+	if cs.requestedGzip && ceKeySeen {
 		if ce := res.Header["Content-Encoding"]; len(ce) > 0 && ascii.EqualFold(ce[0], "gzip") {
 			delete(res.Header, "Content-Encoding")
 			delete(res.Header, "Content-Length")

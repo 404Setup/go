@@ -1063,10 +1063,15 @@ type body struct {
 	sigMu              sync.Mutex
 	sigClosed          bool
 	sigDone            bool
+	sigDirect          bool
+	sigDirectAlive     bool
 	sigRerr            error
 	sigPC              *persistConn
 	sigWaitForBodyRead chan bodyReadStatus
 	sigEOFC            chan struct{}
+	sigTrace           *httptrace.ClientTrace
+	sigCancel          func(error)
+	sigStopCtx         func() bool
 }
 
 func (b *body) attachEOFSignal(pc *persistConn, waitForBodyRead chan bodyReadStatus, eofc chan struct{}) {
@@ -1076,20 +1081,67 @@ func (b *body) attachEOFSignal(pc *persistConn, waitForBodyRead chan bodyReadSta
 	b.sigEOFC = eofc
 }
 
+func (b *body) attachEOFSignalDirect(pc *persistConn, waitForBodyRead chan bodyReadStatus, eofc chan struct{}, trace *httptrace.ClientTrace, cancel func(error), alive bool) {
+	b.sigAttached = true
+	b.sigDirect = true
+	b.sigDirectAlive = alive
+	b.sigPC = pc
+	b.sigWaitForBodyRead = waitForBodyRead
+	b.sigEOFC = eofc
+	b.sigTrace = trace
+	b.sigCancel = cancel
+}
+
 // caller must hold b.sigMu.
 func (b *body) sigCondfnLocked(err error) error {
 	if b.sigDone {
 		return err
 	}
 	b.sigDone = true
-	if b.sigWaitForBodyRead == nil {
+	if b.sigWaitForBodyRead == nil && !b.sigDirect {
 		return err
 	}
 	if err == io.EOF {
+		if b.sigDirect {
+			if b.sigStopCtx != nil {
+				b.sigStopCtx()
+			}
+			if b.sigCancel != nil {
+				b.sigCancel(errRequestDone)
+			}
+			if b.sigDirectAlive {
+				idleErr, alive := b.sigPC.finishIdleConn(b.sigTrace)
+				if alive && idleErr == nil {
+					if b.sigWaitForBodyRead != nil {
+						b.sigWaitForBodyRead <- bodyReadEOFDirectAlive
+					} else {
+						b.sigPC.t.poolArmPromoteTimer()
+					}
+					return err
+				}
+			}
+			if b.sigWaitForBodyRead != nil {
+				b.sigWaitForBodyRead <- bodyReadEOFDirectDead
+			} else {
+				b.sigPC.CloseWithError(errDirectConnClosed)
+			}
+			return err
+		}
 		b.sigWaitForBodyRead <- bodyReadEOF
 		<-b.sigEOFC // see comment above eofc declaration in transport.go
 	} else {
-		b.sigWaitForBodyRead <- bodyReadError
+		if b.sigStopCtx != nil {
+			b.sigStopCtx()
+		}
+		if b.sigWaitForBodyRead != nil {
+			b.sigWaitForBodyRead <- bodyReadError
+		} else if b.sigDirect && b.sigPC != nil {
+			closeErr := err
+			if closeErr == nil {
+				closeErr = errDirectBodyClosedEarly
+			}
+			b.sigPC.CloseWithError(closeErr)
+		}
 		if err != nil && b.sigPC != nil {
 			if cerr := b.sigPC.canceled(); cerr != nil {
 				return cerr
@@ -1313,6 +1365,11 @@ func (b *body) unreadDataSizeLocked() int64 {
 	return -1
 }
 
+var (
+	errDirectConnClosed      = errors.New("http: close after reply")
+	errDirectBodyClosedEarly = errors.New("http: body closed before EOF")
+)
+
 func (b *body) Close() error {
 	if b == nil {
 		return nil
@@ -1331,6 +1388,22 @@ func (b *body) Close() error {
 			if waitCh != nil {
 				waitCh <- bodyReadClosedEarly
 				<-eofc // will be closed by deferred call at the end of readLoop
+			} else if b.sigDirect && b.sigPC != nil {
+				if b.sigStopCtx != nil {
+					b.sigStopCtx()
+				}
+				pc := b.sigPC
+				trace := b.sigTrace
+				tryDrain := b.sigDirectAlive && (pc.isClientConn || !pc.t.closeConnsOnIdle())
+				if resp, ok := b.hdr.(*Response); ok && resp.ContentLength > maxPostCloseReadBytes {
+					tryDrain = false
+				}
+				if tryDrain {
+					b.discardTrailer()
+					go pc.drainDirectAndFinish(b, trace)
+				} else {
+					pc.CloseWithError(errDirectBodyClosedEarly)
+				}
 			}
 			return nil
 		}

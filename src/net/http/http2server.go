@@ -35,26 +35,25 @@ func (s *Server) configureHTTP2() {
 		s.h2IdleTimeout = s.ReadTimeout
 	}
 
-	if s.TLSConfig == nil {
-		s.TLSConfig = &tls.Config{}
-	}
 	s.nextProtoErr = h2srv.Configure(http2ServerConfig{s}, s.TLSConfig)
 	if s.nextProtoErr != nil {
 		return
 	}
 
-	s.RegisterOnShutdown(h2srv.GracefulShutdown)
-
 	if s.TLSNextProto == nil {
-		s.TLSNextProto = make(map[string]func(*Server, *tls.Conn, Handler))
+		s.TLSNextProto = make(map[string]func(*Server, *tls.Conn, Handler), 1)
 	}
 	// Historically, the presence of a TLSNextProto["h2"] key has been the signal to
 	// enable/disable HTTP/2 support. Set a value in the map, but we'll never use it.
-	s.TLSNextProto["h2"] = func(hs *Server, c *tls.Conn, h Handler) {
-		c.Close()
-	}
+	s.TLSNextProto["h2"] = http2UnreachableNextProto
 
+	s.mu.Lock()
 	s.h2 = h2srv
+	s.mu.Unlock()
+}
+
+func http2UnreachableNextProto(hs *Server, c *tls.Conn, h Handler) {
+	c.Close()
 }
 
 func (s *Server) setHTTP2Config(conf http2ExternalServerConfig) {

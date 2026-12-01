@@ -29,6 +29,7 @@ type routingNode struct {
 	// A leaf node holds a single pattern and the Handler it was registered
 	// with.
 	pattern *pattern
+	patStr  string
 	handler Handler
 
 	// An interior node maps parts of the incoming request to child nodes.
@@ -44,7 +45,10 @@ type routingNode struct {
 	// Precomputed exact-path lookup table attached only to method-level nodes
 	// in immutable ServeMux snapshots (cloneSnapshot). Kept behind a single
 	// pointer so interior/leaf routingNodes stay compact.
-	static *staticRoutes
+	static            *staticRoutes
+	noHost            bool
+	emptyMethodStatic *staticRoutes
+	getMethodStatic   *staticRoutes
 }
 
 type staticRoutes struct {
@@ -69,6 +73,16 @@ func (root *routingNode) cloneSnapshot() *routingNode {
 		populateHostStaticTables(hostNode)
 		return true
 	})
+	if len(c.children.s) == 0 && c.children.m == nil {
+		c.noHost = true
+		if ec := c.emptyChild; ec != nil {
+			if len(ec.children.s) == 0 && ec.children.m == nil && ec.emptyChild != nil {
+				c.emptyMethodStatic = ec.emptyChild.static
+			} else if ec.emptyChild == nil && len(ec.children.s) == 1 && ec.children.s[0].key == "GET" {
+				c.getMethodStatic = ec.children.s[0].value.static
+			}
+		}
+	}
 	return c
 }
 
@@ -242,6 +256,7 @@ func (n *routingNode) clone() *routingNode {
 	}
 	c := &routingNode{
 		pattern:    n.pattern,
+		patStr:     n.patStr,
 		handler:    n.handler,
 		multiChild: n.multiChild.clone(),
 		emptyChild: n.emptyChild.clone(),
@@ -303,6 +318,7 @@ func (n *routingNode) set(p *pattern, h Handler) {
 		panic("non-nil leaf fields")
 	}
 	n.pattern = p
+	n.patStr = p.String()
 	n.handler = h
 	if len(p.segments) > 0 {
 		last := p.lastSegment()
@@ -388,6 +404,10 @@ func (mb *matchBuf) result() []string {
 // For example, if the request path is "/a/b/c" and the pattern is "/{x}/b/{y}",
 // then the second return value will be []string{"a", "c"}.
 func (root *routingNode) match(host, method, path string) (*routingNode, []string) {
+	return root.matchInto(host, method, path, false)
+}
+
+func (root *routingNode) matchInto(host, method, path string, skipGetStatic bool) (*routingNode, []string) {
 	if host != "" && (len(root.children.s) > 0 || root.children.m != nil) {
 		// There is a host. If there is a pattern that specifies that host and it
 		// matches, we are done. If the pattern doesn't match, fall through to
@@ -398,7 +418,7 @@ func (root *routingNode) match(host, method, path string) (*routingNode, []strin
 			}
 		}
 	}
-	return root.emptyChild.matchMethodAndPath(method, path)
+	return root.emptyChild.matchMethodAndPathInto(method, path, skipGetStatic)
 }
 
 // matchTrailingSlash is like match, but matches as if path had a trailing slash.
@@ -476,14 +496,20 @@ func (n *routingNode) matchPathTrailingSlash(path string) *routingNode {
 // Its return values are the same as [routingNode.match].
 // The receiver should be a child of the root.
 func (n *routingNode) matchMethodAndPath(method, path string) (*routingNode, []string) {
+	return n.matchMethodAndPathInto(method, path, false)
+}
+
+func (n *routingNode) matchMethodAndPathInto(method, path string, skipGetStatic bool) (*routingNode, []string) {
 	if n == nil {
 		return nil, nil
 	}
 	if len(n.children.s) > 0 || n.children.m != nil {
 		if c := n.findChild(method); c != nil {
 			if st := c.static; st != nil {
-				if l := st.lookup(path); l != nil {
-					return l, nil
+				if !(skipGetStatic && method == "GET") {
+					if l := st.lookup(path); l != nil {
+						return l, nil
+					}
 				}
 				if !st.only || strings.IndexByte(path, '%') >= 0 {
 					return n.matchMethodAndPathTree(method, path, c)
@@ -495,8 +521,10 @@ func (n *routingNode) matchMethodAndPath(method, path string) (*routingNode, []s
 		if method == "HEAD" {
 			if c := n.findChild("GET"); c != nil {
 				if st := c.static; st != nil {
-					if l := st.lookup(path); l != nil {
-						return l, nil
+					if !skipGetStatic {
+						if l := st.lookup(path); l != nil {
+							return l, nil
+						}
 					}
 					if !st.only || strings.IndexByte(path, '%') >= 0 {
 						return n.matchMethodAndPathTree(method, path, nil)

@@ -99,6 +99,9 @@ type Server struct {
 
 func (s *Server) registerConn(sc *serverConn) {
 	s.mu.Lock()
+	if s.activeConns == nil {
+		s.activeConns = make(map[*serverConn]struct{})
+	}
 	s.activeConns[sc] = struct{}{}
 	s.mu.Unlock()
 }
@@ -143,9 +146,7 @@ func putErrChan(ch chan error) {
 }
 
 func (s *Server) Configure(conf ServerConfig, tcfg *tls.Config) error {
-	s.activeConns = make(map[*serverConn]struct{})
-
-	if tcfg.CipherSuites != nil && tcfg.MinVersion < tls.VersionTLS13 {
+	if tcfg != nil && tcfg.CipherSuites != nil && tcfg.MinVersion < tls.VersionTLS13 {
 		// If they already provided a TLS 1.0–1.2 CipherSuite list, return an
 		// error if it is missing ECDHE_RSA_WITH_AES_128_GCM_SHA256 or
 		// ECDHE_ECDSA_WITH_AES_128_GCM_SHA256.
@@ -512,6 +513,7 @@ type serverConn struct {
 	peerMaxHeaderListSize       uint32            // zero means unknown (default)
 	canonHeader                 map[string]string // http2-lower-case -> Go-Canonical-Case
 	canonHeaderKeysSize         int               // canonHeader keys size in bytes
+	hdrStrs                     []string          // reusable slice backing for single-value request headers
 	writingFrame                bool              // started writing a frame (on serve goroutine or separate)
 	writingFrameAsync           bool              // started a frame on its own goroutine but haven't heard back on wroteFrameCh
 	needsFrameFlush             bool              // last frame write wasn't a flush
@@ -636,7 +638,7 @@ type stream struct {
 	id        uint32
 	body      *pipe // non-nil if expecting DATA frames
 	reqBody   *requestBody
-	cw        closeWaiter // closed wait stream transitions to closed state
+	cw        lazySignal // closed when stream transitions to closed state
 	ctx       context.Context
 	cancelCtx func()
 	sctx      streamContext
@@ -659,6 +661,7 @@ type stream struct {
 
 	reqBodyStorage requestBody
 	resHeaders     writeResHeaders
+	inlineData     [128]byte
 }
 
 func (st *stream) cancel() {
@@ -1358,7 +1361,7 @@ func (sc *serverConn) writeDataFromHandler(stream *stream, data []byte, endStrea
 		frameWriteDone = true
 	case <-sc.doneServing:
 		return errClientDisconnected
-	case <-stream.cw:
+	case <-stream.cw.chan_():
 		// If both ch and stream.cw were ready (as might
 		// happen on the final Write after an http.Handler
 		// ends), prefer the write result. Otherwise this
@@ -1443,9 +1446,12 @@ func (sc *serverConn) writeFrame(wr FrameWriteRequest) {
 
 	// Don't send a 100-continue response if we've already sent headers.
 	// See golang.org/issue/14030.
-	switch wr.write.(type) {
+	switch v := wr.write.(type) {
 	case *writeResHeaders:
 		wr.stream.wroteHeaders = true
+		if v.handlerDone {
+			sc.handlerDone()
+		}
 	case write100ContinueHeadersFrame:
 		if wr.stream.wroteHeaders {
 			// We do not need to notify wr.done because this frame is
@@ -1538,9 +1544,32 @@ func (sc *serverConn) startFrameWrite(wr FrameWriteRequest) {
 				sc.writingFrameAsync = false
 				sc.wroteFrame(frameWriteResult{wr: wr, err: nil})
 			}
+		} else if len(wrh.data) > 0 && len(headerBlock) <= 16384 &&
+			frameHeaderLen+len(headerBlock)+frameHeaderLen+len(wrh.data) <= sc.bw.Available() &&
+			func() bool {
+				if wr.stream == nil {
+					return false
+				}
+				avail, ok := wr.stream.flow.available()
+				return ok && avail >= int32(len(wrh.data))
+			}() {
+			sc.writingFrameAsync = false
+			err := sc.framer.WriteHeaders(HeadersFrameParam{
+				StreamID:      wrh.streamID,
+				BlockFragment: headerBlock,
+				EndStream:     false,
+				EndHeaders:    true,
+			})
+			if err == nil {
+				wr.stream.flow.take(int32(len(wrh.data)))
+				err = sc.framer.WriteData(wrh.streamID, true, wrh.data)
+				wrh.endStream = true
+				wrh.data = nil
+			}
+			sc.wroteFrame(frameWriteResult{wr: wr, err: err})
 		} else if len(headerBlock) <= 16384 && frameHeaderLen+len(headerBlock) <= sc.bw.Available() {
 			sc.writingFrameAsync = false
-			sc.deferFlushForHeaders = !wrh.endStream
+			sc.deferFlushForHeaders = !wrh.endStream && len(wrh.data) == 0
 			err := sc.framer.WriteHeaders(HeadersFrameParam{
 				StreamID:      wrh.streamID,
 				BlockFragment: headerBlock,
@@ -1632,6 +1661,19 @@ func (sc *serverConn) wroteFrame(res frameWriteResult) {
 
 	// Reply (if requested) to unblock the ServeHTTP goroutine.
 	wr.replyToWriter(res.err)
+
+	if res.err == nil {
+		if wrh, ok := wr.write.(*writeResHeaders); ok && len(wrh.data) > 0 {
+			p := wrh.data
+			wrh.data = nil
+			if st := wr.stream; st != nil && st.state != stateClosed && st.state != stateHalfClosedLocal {
+				sc.writeSched.Push(FrameWriteRequest{
+					write:  &writeData{streamID: wrh.streamID, p: p, endStream: true},
+					stream: st,
+				})
+			}
+		}
+	}
 
 	sc.scheduleFrameWrite()
 }
@@ -1999,7 +2041,7 @@ func (sc *serverConn) closeStream(st *stream, err error) {
 	}
 	st.closeErr = err
 	st.cancel()
-	st.cw.Close() // signals Handler's CloseNotifier, unblocks writes, etc
+	st.cw.close() // signals Handler's CloseNotifier, unblocks writes, etc
 	sc.writeSched.CloseStream(st.id)
 }
 
@@ -2494,7 +2536,6 @@ func (sc *serverConn) newStream(id, pusherID uint32, state streamState, priority
 		},
 	}
 	st.ctx = &st.sctx
-	st.cw.Init()
 	st.flow.conn = &sc.flow // link to conn-level counter
 	st.inflow.init(sc.initialStreamRecvWindowSize)
 	if writeTimeout := sc.hs.WriteTimeout(); writeTimeout > 0 {
@@ -2576,21 +2617,38 @@ func (sc *serverConn) newWriterAndRequest(st *stream, f *MetaHeadersFrame) (*res
 		return nil, nil, sc.countError("bad_path_method", streamError(f.StreamID, ErrCodeProtocol))
 	}
 
-	strs := make([]string, len(regularFields))
+	var strs []string
+	if n := len(regularFields); n > 0 {
+		if len(sc.hdrStrs) < n {
+			capN := max(n, 32)
+			sc.hdrStrs = make([]string, capN)
+		}
+		strs, sc.hdrStrs = sc.hdrStrs[:n], sc.hdrStrs[n:]
+	}
 	header := make(Header, len(regularFields))
 	rp.Header = header
+	var seenMask uint64
 	for _, hf := range regularFields {
 		if hf.Name == "" {
 			return nil, nil, sc.countError("invalid_pseudo_header", streamError(f.StreamID, ErrCodeProtocol))
 		}
 		key := sc.canonicalHeader(hf.Name)
-		vv := header[key]
-		if vv == nil && len(strs) > 0 {
-			vv, strs = strs[:1:1], strs[1:]
+		bit := uint64(1) << ((uint64(key[0]) ^ uint64(key[len(key)-1])<<3 ^ uint64(len(key))<<4) & 63)
+		if seenMask&bit == 0 && len(strs) > 0 {
+			seenMask |= bit
+			vv := strs[:1:1]
+			strs = strs[1:]
 			vv[0] = hf.Value
 			header[key] = vv
 		} else {
-			header[key] = append(vv, hf.Value)
+			vv := header[key]
+			if vv == nil && len(strs) > 0 {
+				vv, strs = strs[:1:1], strs[1:]
+				vv[0] = hf.Value
+				header[key] = vv
+			} else {
+				header[key] = append(vv, hf.Value)
+			}
 		}
 	}
 	if rp.Authority == "" {
@@ -2741,7 +2799,12 @@ func (sc *serverConn) handlerDone() {
 
 // Run on its own goroutine.
 func (sc *serverConn) runHandler(rw *responseWriter, req *ServerRequest, handleRequest func(*ResponseWriter, *ServerRequest) error) {
-	defer sc.sendServeMsg(handlerDoneMsg)
+	markedDone := false
+	defer func() {
+		if !markedDone {
+			sc.sendServeMsg(handlerDoneMsg)
+		}
+	}()
 	err := handleRequest(rw, req)
 	rw.rws.stream.cancel()
 	if b := rw.rws.stream.reqBody; b != nil {
@@ -2757,7 +2820,7 @@ func (sc *serverConn) runHandler(rw *responseWriter, req *ServerRequest, handleR
 		})
 		return
 	}
-	rw.handlerDone()
+	markedDone = rw.handlerDone()
 }
 
 func handleHeaderListTooLong(w *ResponseWriter, r *ServerRequest) error {
@@ -2776,7 +2839,7 @@ func handleHeaderListTooLong(w *ResponseWriter, r *ServerRequest) error {
 func (sc *serverConn) writeHeaders(st *stream, headerData *writeResHeaders) error {
 	sc.serveG.checkNotOn() // NOT on
 	var errc chan error
-	if headerData.h != nil {
+	if headerData.h != nil && !headerData.noDoneWait {
 		// If there's a header map (which we don't own), so we have to block on
 		// waiting for this frame to be written, so an http.Flush mid-handler
 		// writes out the correct value of keys, before a handler later potentially
@@ -2797,7 +2860,7 @@ func (sc *serverConn) writeHeaders(st *stream, headerData *writeResHeaders) erro
 			return err
 		case <-sc.doneServing:
 			return errClientDisconnected
-		case <-st.cw:
+		case <-st.cw.chan_():
 			return errStreamClosed
 		}
 	}
@@ -2939,9 +3002,10 @@ type responseWriterState struct {
 	snapHeader    Header   // snapshot of handlerHeader at WriteHeader time
 	trailers      []string // set in writeChunk
 	status        int      // status code passed to WriteHeader
-	wroteHeader   bool     // WriteHeader called (explicitly or implicitly). Not necessarily sent to user yet.
-	sentHeader    bool     // have we sent the header frame?
-	handlerDone   bool     // handler has finished
+	wroteHeader       bool     // WriteHeader called (explicitly or implicitly). Not necessarily sent to user yet.
+	sentHeader        bool     // have we sent the header frame?
+	handlerDone       bool     // handler has finished
+	markedHandlerDone bool     // writeResHeaders already carried handlerDone to serveLoop
 
 	sentContentLen int64 // non-zero if handler set a Content-Length header
 	wroteBytes     int64
@@ -3056,21 +3120,34 @@ func (rws *responseWriterState) writeChunk(p []byte) (n int, err error) {
 			snapH = nil
 		}
 		endStream := (rws.handlerDone && !rws.hasTrailers() && len(p) == 0) || isHeadResp
+		var inlineData []byte
+		fuseDone := rws.handlerDone && !rws.hasTrailers() && (isHeadResp || len(p) <= len(rws.stream.inlineData))
+		if fuseDone && !isHeadResp && len(p) > 0 {
+			copy(rws.stream.inlineData[:], p)
+			inlineData = rws.stream.inlineData[:len(p)]
+		}
 		rws.stream.resHeaders = writeResHeaders{
 			streamID:      rws.stream.id,
 			httpResCode:   rws.status,
 			h:             snapH,
+			data:          inlineData,
 			endStream:     endStream,
+			handlerDone:   fuseDone,
+			noDoneWait:    rws.handlerDone,
 			contentType:   ctype,
 			contentLength: clen,
 			date:          date,
 		}
+		if fuseDone {
+			rws.markedHandlerDone = true
+		}
 		err = rws.conn.writeHeaders(rws.stream, &rws.stream.resHeaders)
 		if err != nil {
+			rws.markedHandlerDone = false
 			return 0, err
 		}
-		if endStream {
-			return 0, nil
+		if endStream || len(inlineData) > 0 {
+			return len(p), nil
 		}
 	}
 	if isHeadResp {
@@ -3236,12 +3313,8 @@ func (w *responseWriter) FlushError() error {
 		// ourselves to force the HTTP response header and/or
 		// final DATA frame (with END_STREAM) to be sent.
 		_, err = chunkWriter{rws}.Write(nil)
-		if err == nil {
-			select {
-			case <-rws.stream.cw:
-				err = rws.stream.closeErr
-			default:
-			}
+		if err == nil && rws.stream.cw.isClosed() {
+			err = rws.stream.closeErr
 		}
 	}
 	return err
@@ -3257,9 +3330,9 @@ func (w *responseWriter) CloseNotify() <-chan bool {
 	if ch == nil {
 		ch = make(chan bool, 1)
 		rws.closeNotifierCh = ch
-		cw := rws.stream.cw
+		cw := rws.stream.cw.chan_()
 		go func() {
-			cw.Wait() // wait for close
+			<-cw // wait for close
 			ch <- true
 		}()
 	}
@@ -3432,10 +3505,11 @@ func (rws *responseWriterState) releaseWriteBuffer() {
 	handlerWriterPool.Put(bw)
 }
 
-func (w *responseWriter) handlerDone() {
+func (w *responseWriter) handlerDone() bool {
 	rws := w.rws
 	rws.handlerDone = true
 	w.Flush()
+	marked := rws.markedHandlerDone
 	if rws.bw != nil {
 		// A failed Flush left data (and a sticky error) behind;
 		// discard both and recycle the buffer.
@@ -3444,6 +3518,7 @@ func (w *responseWriter) handlerDone() {
 	w.rws = nil
 	*rws = responseWriterState{}
 	responseWriterStatePool.Put(rws)
+	return marked
 }
 
 // Push errors.
@@ -3535,7 +3610,7 @@ func (w *responseWriter) Push(target, method string, header Header) error {
 	case <-sc.doneServing:
 		sc.endServeSend()
 		return errClientDisconnected
-	case <-st.cw:
+	case <-st.cw.chan_():
 		sc.endServeSend()
 		return errStreamClosed
 	case sc.serveMsgCh <- msg:
@@ -3544,7 +3619,7 @@ func (w *responseWriter) Push(target, method string, header Header) error {
 	select {
 	case <-sc.doneServing:
 		return errClientDisconnected
-	case <-st.cw:
+	case <-st.cw.chan_():
 		return errStreamClosed
 	case err := <-msg.done:
 		putErrChan(msg.done)

@@ -72,6 +72,9 @@ var (
 )
 
 func SetReadLoopBeforeNextReadHook(f func()) {
+	testHookMu.Lock()
+	testHookReadLoopBeforeNextReadSet = f != nil
+	testHookMu.Unlock()
 	unnilTestHook(&f)
 	testHookReadLoopBeforeNextRead = f
 }

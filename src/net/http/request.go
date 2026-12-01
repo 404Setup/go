@@ -1517,6 +1517,9 @@ func readMIMEHeader(r *textproto.Reader, maxMemory, maxHeaders int64) (textproto
 //go:linkname readMIMEHeaderFast net/textproto.readMIMEHeaderFast
 func readMIMEHeaderFast(b *bufio.Reader, maxMemory, maxHeaders int64, skipHost bool) (m textproto.MIMEHeader, haveHost bool, hostHeader string, hostCount int, handled bool, err error)
 
+//go:linkname readMIMEHeaderFastSlabs net/textproto.readMIMEHeaderFastSlabs
+func readMIMEHeaderFastSlabs(b *bufio.Reader, maxMemory, maxHeaders int64, skipHost bool, strSlab *[]string, byteSlab *[]byte) (m textproto.MIMEHeader, haveHost bool, hostHeader string, hostCount int, hasSpaceKey bool, handled bool, err error)
+
 // readRequest should be an internal detail,
 // but widely used packages access it using linkname.
 // Notable members of the hall of shame include:
@@ -1656,22 +1659,44 @@ func readLineBytes(b *bufio.Reader) ([]byte, error) {
 	return line, nil
 }
 
+func allocRequestSlabString(b []byte, byteSlab *[]byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	if byteSlab != nil && len(b) <= 512 {
+		slab := *byteSlab
+		if len(slab) < len(b) {
+			slab = make([]byte, 2048)
+		}
+		copy(slab, b)
+		s := unsafe.String(&slab[0], len(b))
+		*byteSlab = slab[len(b):]
+		return s
+	}
+	return string(b)
+}
+
 func readRequestLimit(b *bufio.Reader, maxHeaders int64, deleteHost bool) (req *Request, haveHost bool, hostHeader string, err error) {
+	req, haveHost, hostHeader, _, err = readRequestLimitSlabs(b, maxHeaders, deleteHost, nil, nil)
+	return req, haveHost, hostHeader, err
+}
+
+func readRequestLimitSlabs(b *bufio.Reader, maxHeaders int64, deleteHost bool, strSlab *[]string, byteSlab *[]byte) (req *Request, haveHost bool, hostHeader string, hasSpaceKey bool, err error) {
 	// First line: GET /index.html HTTP/1.0
 	line, err := readLineBytes(b)
 	if err != nil {
-		return nil, false, "", err
+		return nil, false, "", false, err
 	}
 
 	i1 := bytes.IndexByte(line, ' ')
 	if i1 < 0 {
-		return nil, false, "", badStringError("malformed HTTP request", string(line))
+		return nil, false, "", false, badStringError("malformed HTTP request", string(line))
 	}
 	methodBytes := line[:i1]
 	rest := line[i1+1:]
 	i2 := bytes.IndexByte(rest, ' ')
 	if i2 < 0 {
-		return nil, false, "", badStringError("malformed HTTP request", string(line))
+		return nil, false, "", false, badStringError("malformed HTTP request", string(line))
 	}
 	uriBytes := rest[:i2]
 	protoBytes := rest[i2+1:]
@@ -1699,7 +1724,7 @@ func readRequestLimit(b *bufio.Reader, maxHeaders int64, deleteHost bool) (req *
 	default:
 		method = string(methodBytes)
 		if !validMethod(method) {
-			return nil, false, "", badStringError("invalid method", method)
+			return nil, false, "", false, badStringError("invalid method", method)
 		}
 	}
 
@@ -1718,7 +1743,7 @@ func readRequestLimit(b *bufio.Reader, maxHeaders int64, deleteHost bool) (req *
 		proto = string(protoBytes)
 		var ok bool
 		if protoMajor, protoMinor, ok = ParseHTTPVersion(proto); !ok {
-			return nil, false, "", badStringError("malformed HTTP version", proto)
+			return nil, false, "", false, badStringError("malformed HTTP version", proto)
 		}
 	}
 
@@ -1747,7 +1772,7 @@ func readRequestLimit(b *bufio.Reader, maxHeaders int64, deleteHost bool) (req *
 		req.URL = &ru.url
 	} else if len(uriBytes) > 1 && uriBytes[0] == '/' && uriBytes[1] != '/' {
 		if qIdx, ok := scanCleanOriginURI(uriBytes); ok {
-			s := string(uriBytes)
+			s := allocRequestSlabString(uriBytes, byteSlab)
 			req.RequestURI = s
 			if qIdx < 0 {
 				ru.url.Path = s
@@ -1763,7 +1788,7 @@ func readRequestLimit(b *bufio.Reader, maxHeaders int64, deleteHost bool) (req *
 		} else {
 			req.RequestURI = string(uriBytes)
 			if req.URL, err = url.ParseRequestURI(req.RequestURI); err != nil {
-				return nil, false, "", err
+				return nil, false, "", false, err
 			}
 		}
 	} else {
@@ -1775,7 +1800,7 @@ func readRequestLimit(b *bufio.Reader, maxHeaders int64, deleteHost bool) (req *
 		}
 
 		if req.URL, err = url.ParseRequestURI(rawurl); err != nil {
-			return nil, false, "", err
+			return nil, false, "", false, err
 		}
 
 		if justAuthority {
@@ -1797,38 +1822,39 @@ func readRequestLimit(b *bufio.Reader, maxHeaders int64, deleteHost bool) (req *
 				req.ContentLength = -1
 				req.Close = true
 			}
-			return req, hasHost, host, nil
+			return req, hasHost, host, false, nil
 		}
 	}
 
 	// Subsequent lines: Key: value.
-	mimeHeader, hdrHaveHost, hdrHostVal, hostCount, handled, err := readMIMEHeaderFast(b, math.MaxInt64, maxHeaders, deleteHost)
+	mimeHeader, hdrHaveHost, hdrHostVal, hostCount, hasSpaceKey, handled, err := readMIMEHeaderFastSlabs(b, math.MaxInt64, maxHeaders, deleteHost, strSlab, byteSlab)
 	if !handled {
 		tp := newTextprotoReader(b)
 		mimeHeader, err = readMIMEHeader(tp, math.MaxInt64, maxHeaders)
 		putTextprotoReader(tp)
+		hasSpaceKey = true
 	}
 	if err != nil {
 		if err == io.EOF {
-			return nil, false, "", io.ErrUnexpectedEOF
+			return nil, false, "", false, io.ErrUnexpectedEOF
 		}
 		// TODO: Add a distinguishable error to net/textproto.
 		if err.Error() == "message too large" {
-			return nil, false, "", errTooLarge
+			return nil, false, "", false, errTooLarge
 		}
-		return nil, false, "", err
+		return nil, false, "", false, err
 	}
 	req.Header = Header(mimeHeader)
 	if handled && deleteHost {
 		if hostCount > 1 {
-			return nil, false, "", fmt.Errorf("too many Host headers")
+			return nil, false, "", false, fmt.Errorf("too many Host headers")
 		}
 		haveHost = hdrHaveHost
 		hostHeader = hdrHostVal
 	} else {
 		hosts := req.Header["Host"]
 		if len(hosts) > 1 {
-			return nil, false, "", fmt.Errorf("too many Host headers")
+			return nil, false, "", false, fmt.Errorf("too many Host headers")
 		}
 		if len(hosts) > 0 {
 			haveHost = true
@@ -1858,7 +1884,7 @@ func readRequestLimit(b *bufio.Reader, maxHeaders int64, deleteHost bool) (req *
 			req.ContentLength = -1
 			req.Close = true
 		}
-		return req, haveHost, hostHeader, nil
+		return req, haveHost, hostHeader, hasSpaceKey, nil
 	}
 
 	fixPragmaCacheControl(req.Header)
@@ -1868,9 +1894,9 @@ func readRequestLimit(b *bufio.Reader, maxHeaders int64, deleteHost bool) (req *
 	err = readTransfer(req, b, maxHeaders)
 	if err != nil {
 		if err == io.EOF {
-			return nil, false, "", io.ErrUnexpectedEOF
+			return nil, false, "", false, io.ErrUnexpectedEOF
 		}
-		return nil, false, "", err
+		return nil, false, "", false, err
 	}
 
 	if req.isH2Upgrade() {
@@ -1883,7 +1909,7 @@ func readRequestLimit(b *bufio.Reader, maxHeaders int64, deleteHost bool) (req *
 		// hijacked. Set Close to ensure that:
 		req.Close = true
 	}
-	return req, haveHost, hostHeader, nil
+	return req, haveHost, hostHeader, hasSpaceKey, nil
 }
 
 // MaxBytesReader is similar to [io.LimitReader] but is intended for

@@ -26,9 +26,12 @@ var errMessageTooLarge = errors.New("message too large")
 // A Reader implements convenience methods for reading requests
 // or responses from a text protocol network connection.
 type Reader struct {
-	R   *bufio.Reader
-	dot *dotReader
-	buf []byte // a re-usable buffer for readContinuedLineSlice
+	R         *bufio.Reader
+	dot       *dotReader
+	buf       []byte // a re-usable buffer for readContinuedLineSlice
+	hdrStrs   []string
+	hdrBytes  []byte
+	hdrReused bool
 }
 
 // NewReader returns a new [Reader] reading from r.
@@ -528,7 +531,15 @@ func readMIMEHeader(r *Reader, maxMemory, maxHeaders int64) (MIMEHeader, error) 
 	}
 	r.closeDot()
 
-	if m, _, _, _, handled, err := readMIMEHeaderBuffered(r.R, maxMemory, maxHeaders, false); handled {
+	var strSlab *[]string
+	var byteSlab *[]byte
+	if r.hdrReused {
+		strSlab = &r.hdrStrs
+		byteSlab = &r.hdrBytes
+	} else {
+		r.hdrReused = true
+	}
+	if m, _, _, _, _, handled, err := readMIMEHeaderWithSlabs(r.R, maxMemory, maxHeaders, false, strSlab, byteSlab); handled {
 		return m, err
 	}
 
@@ -640,7 +651,13 @@ func readMIMEHeader(r *Reader, maxMemory, maxHeaders int64) (MIMEHeader, error) 
 
 //go:linkname readMIMEHeaderFast
 func readMIMEHeaderFast(b *bufio.Reader, maxMemory, maxHeaders int64, skipHost bool) (m MIMEHeader, haveHost bool, hostHeader string, hostCount int, handled bool, err error) {
-	return readMIMEHeaderBuffered(b, maxMemory, maxHeaders, skipHost)
+	m, haveHost, hostHeader, hostCount, _, handled, err = readMIMEHeaderWithSlabs(b, maxMemory, maxHeaders, skipHost, nil, nil)
+	return m, haveHost, hostHeader, hostCount, handled, err
+}
+
+//go:linkname readMIMEHeaderFastSlabs
+func readMIMEHeaderFastSlabs(b *bufio.Reader, maxMemory, maxHeaders int64, skipHost bool, strSlab *[]string, byteSlab *[]byte) (m MIMEHeader, haveHost bool, hostHeader string, hostCount int, hasSpaceKey bool, handled bool, err error) {
+	return readMIMEHeaderWithSlabs(b, maxMemory, maxHeaders, skipHost, strSlab, byteSlab)
 }
 
 type hdrSpan struct {
@@ -655,22 +672,44 @@ type hdrSpan struct {
 // When the block is incomplete, contains obs-fold continuations, or is missing a
 // colon on any line, it leaves b unconsumed and unmodified and returns handled=false.
 func readMIMEHeaderBuffered(b *bufio.Reader, maxMemory, maxHeaders int64, skipHost bool) (m MIMEHeader, haveHost bool, hostHeader string, hostCount int, handled bool, err error) {
+	m, haveHost, hostHeader, hostCount, _, handled, err = readMIMEHeaderWithSlabs(b, maxMemory, maxHeaders, skipHost, nil, nil)
+	return m, haveHost, hostHeader, hostCount, handled, err
+}
+
+func allocSlabString(b []byte, byteSlab *[]byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	if byteSlab != nil && len(b) <= 512 {
+		slab := *byteSlab
+		if len(slab) < len(b) {
+			slab = make([]byte, 2048)
+		}
+		copy(slab, b)
+		s := unsafe.String(&slab[0], len(b))
+		*byteSlab = slab[len(b):]
+		return s
+	}
+	return string(b)
+}
+
+func readMIMEHeaderWithSlabs(b *bufio.Reader, maxMemory, maxHeaders int64, skipHost bool, strSlab *[]string, byteSlab *[]byte) (m MIMEHeader, haveHost bool, hostHeader string, hostCount int, hasSpaceKey bool, handled bool, err error) {
 	if maxMemory < 0 {
-		return nil, false, "", 0, true, errMessageTooLarge
+		return nil, false, "", 0, false, true, errMessageTooLarge
 	}
 	if b.Buffered() == 0 {
 		b.Peek(1)
 	}
 	s := b.Buffered()
 	if s == 0 {
-		return nil, false, "", 0, false, nil
+		return nil, false, "", 0, false, false, nil
 	}
 	peek, _ := b.Peek(s)
 	if len(peek) == 0 || peek[0] == ' ' || peek[0] == '\t' {
-		return nil, false, "", 0, false, nil
+		return nil, false, "", 0, false, false, nil
 	}
 
-	var stackSpans [32]hdrSpan
+	var stackSpans [12]hdrSpan
 	var extraSpans []hdrSpan
 	n := 0
 	valBytes := 0
@@ -679,7 +718,7 @@ func readMIMEHeaderBuffered(b *bufio.Reader, maxMemory, maxHeaders int64, skipHo
 	for pos < len(peek) {
 		nl := bytes.IndexByte(peek[pos:], '\n')
 		if nl < 0 {
-			return nil, false, "", 0, false, nil
+			return nil, false, "", 0, false, false, nil
 		}
 		lineStart := pos
 		lineEnd := pos + nl
@@ -692,21 +731,21 @@ func readMIMEHeaderBuffered(b *bufio.Reader, maxMemory, maxHeaders int64, skipHo
 			break
 		}
 		if peek[lineStart] == ' ' || peek[lineStart] == '\t' {
-			return nil, false, "", 0, false, nil
+			return nil, false, "", 0, false, false, nil
 		}
 		line := peek[lineStart:lineEnd]
 		colonIdx := bytes.IndexByte(line, ':')
 		if colonIdx < 0 {
-			return nil, false, "", 0, false, nil
+			return nil, false, "", 0, false, false, nil
 		}
 		if maxMemory != math.MaxInt64 && int64(pos)+int64(n+1)*200 > maxMemory {
-			return nil, false, "", 0, false, nil
+			return nil, false, "", 0, false, false, nil
 		}
 		if int64(len(line)) > maxMemory {
-			return nil, false, "", 0, false, nil
+			return nil, false, "", 0, false, false, nil
 		}
 		if int64(pos) > math.MaxUint32 {
-			return nil, false, "", 0, false, nil
+			return nil, false, "", 0, false, false, nil
 		}
 		kEnd := lineStart + colonIdx
 		start := kEnd + 1
@@ -737,27 +776,37 @@ func readMIMEHeaderBuffered(b *bufio.Reader, maxMemory, maxHeaders int64, skipHo
 		n++
 	}
 	if !hasEnd {
-		return nil, false, "", 0, false, nil
+		return nil, false, "", 0, false, false, nil
 	}
 	if n == 0 {
 		b.Discard(pos)
-		return make(MIMEHeader), false, "", 0, true, nil
+		return make(MIMEHeader), false, "", 0, false, true, nil
 	}
 
 	hint := n
 	if hint > 1000 {
 		hint = 1000
 	}
-	strs := make([]string, hint)
+	var strs []string
+	if strSlab != nil && hint <= 64 {
+		slab := *strSlab
+		if len(slab) < hint {
+			slab = make([]string, 64)
+		}
+		strs = slab[:hint:hint]
+		*strSlab = slab[hint:]
+	} else {
+		strs = make([]string, hint)
+	}
 	mapHint := hint
 	if skipHost && mapHint > 1 {
 		mapHint--
 	}
-	m = make(MIMEHeader, mapHint)
 
 	var valBuf []byte
 	remKeys := n
 	remVal := valBytes
+	var seenMask uint64
 	for i := 0; i < n; i++ {
 		var sp hdrSpan
 		if i < len(stackSpans) {
@@ -768,46 +817,141 @@ func readMIMEHeaderBuffered(b *bufio.Reader, maxMemory, maxHeaders int64, skipHo
 		k := peek[sp.kStart:sp.kEnd]
 		v := peek[sp.vStart:sp.vEnd]
 
-		if !validHeaderValueBytes(v) {
-			cur := int(sp.vEnd) + bytes.IndexByte(peek[sp.vEnd:pos], '\n') + 1
-			err := ProtocolError(fmt.Sprintf("malformed MIME header line: %q", peek[sp.kStart:sp.vEnd]))
-			b.Discard(cur)
-			return m, haveHost, hostHeader, hostCount, true, err
+		valid := true
+		vi := 0
+		for ; vi+8 <= len(v); vi += 8 {
+			w := byteorder.LEUint64(v[vi:])
+			if ((w & 0x8080808080808080) | ((w - 0x2020202020202020) & 0x8080808080808080) | ((w + 0x0101010101010101) & 0x8080808080808080)) != 0 {
+				valid = validHeaderValueBytes(v[vi:])
+				vi = len(v)
+				break
+			}
 		}
-		key, ok := canonicalMIMEHeaderKey(k)
-		if !ok {
+		for ; vi < len(v); vi++ {
+			c := v[vi]
+			if c < ' ' || c >= 0x7f {
+				valid = validHeaderValueBytes(v[vi:])
+				break
+			}
+		}
+		if !valid {
 			cur := int(sp.vEnd) + bytes.IndexByte(peek[sp.vEnd:pos], '\n') + 1
 			err := ProtocolError(fmt.Sprintf("malformed MIME header line: %q", peek[sp.kStart:sp.vEnd]))
 			b.Discard(cur)
-			return m, haveHost, hostHeader, hostCount, true, err
+			if m == nil {
+				m = make(MIMEHeader)
+			}
+			return m, haveHost, hostHeader, hostCount, hasSpaceKey, true, err
+		}
+		var key string
+		var keyHasSpace, ok bool
+		switch len(k) {
+		case 4:
+			switch string(k) {
+			case "Host", "host":
+				key, ok = "Host", true
+			case "Date", "date":
+				key, ok = "Date", true
+			}
+		case 6:
+			switch string(k) {
+			case "Accept", "accept":
+				key, ok = "Accept", true
+			case "Server", "server":
+				key, ok = "Server", true
+			case "Cookie", "cookie":
+				key, ok = "Cookie", true
+			case "Origin", "origin":
+				key, ok = "Origin", true
+			}
+		case 7:
+			if string(k) == "Referer" || string(k) == "referer" {
+				key, ok = "Referer", true
+			}
+		case 8:
+			if string(k) == "Location" || string(k) == "location" {
+				key, ok = "Location", true
+			}
+		case 10:
+			switch string(k) {
+			case "User-Agent", "user-agent":
+				key, ok = "User-Agent", true
+			case "Connection", "connection":
+				key, ok = "Connection", true
+			}
+		case 12:
+			if string(k) == "Content-Type" || string(k) == "content-type" {
+				key, ok = "Content-Type", true
+			}
+		case 13:
+			switch string(k) {
+			case "Cache-Control", "cache-control":
+				key, ok = "Cache-Control", true
+			case "Authorization", "authorization":
+				key, ok = "Authorization", true
+			}
+		case 14:
+			if string(k) == "Content-Length" || string(k) == "content-length" {
+				key, ok = "Content-Length", true
+			}
+		case 15:
+			switch string(k) {
+			case "Accept-Encoding", "accept-encoding":
+				key, ok = "Accept-Encoding", true
+			case "Accept-Language", "accept-language":
+				key, ok = "Accept-Language", true
+			}
+		case 17:
+			if string(k) == "Transfer-Encoding" || string(k) == "transfer-encoding" {
+				key, ok = "Transfer-Encoding", true
+			}
+		}
+		if !ok {
+			key, keyHasSpace, ok = canonicalMIMEHeaderKeySlab(k, byteSlab)
+			if keyHasSpace {
+				hasSpaceKey = true
+			}
+			if !ok {
+				cur := int(sp.vEnd) + bytes.IndexByte(peek[sp.vEnd:pos], '\n') + 1
+				err := ProtocolError(fmt.Sprintf("malformed MIME header line: %q", peek[sp.kStart:sp.vEnd]))
+				b.Discard(cur)
+				if m == nil {
+					m = make(MIMEHeader)
+				}
+				return m, haveHost, hostHeader, hostCount, hasSpaceKey, true, err
+			}
 		}
 
 		maxHeaders--
 		if maxHeaders < 0 {
 			cur := int(sp.vEnd) + bytes.IndexByte(peek[sp.vEnd:pos], '\n') + 1
 			b.Discard(cur)
-			return nil, haveHost, hostHeader, hostCount, true, errMessageTooLarge
+			return nil, haveHost, hostHeader, hostCount, hasSpaceKey, true, errMessageTooLarge
 		}
 
 		remKeys--
 		remVal -= len(v)
 		value, interned := internHeaderValue(v)
 		if !interned {
-			if len(valBuf) < len(v) {
-				if remKeys > 0 && remVal > 0 && int64(len(v)+remVal) <= maxMemory {
-					allocSize := len(v) + remVal
-					if allocSize > 4096 {
-						allocSize = max(len(v), 4096)
-					}
-					valBuf = make([]byte, allocSize)
-				}
-			}
-			if len(valBuf) >= len(v) {
-				copy(valBuf, v)
-				value = unsafe.String(&valBuf[0], len(v))
-				valBuf = valBuf[len(v):]
+			if byteSlab != nil {
+				value = allocSlabString(v, byteSlab)
 			} else {
-				value = string(v)
+				if len(valBuf) < len(v) {
+					if remKeys > 0 && remVal > 0 && int64(len(v)+remVal) <= maxMemory {
+						allocSize := len(v) + remVal
+						if allocSize > 4096 {
+							allocSize = max(len(v), 4096)
+						}
+						valBuf = make([]byte, allocSize)
+					}
+				}
+				if len(valBuf) >= len(v) {
+					copy(valBuf, v)
+					value = unsafe.String(&valBuf[0], len(v))
+					valBuf = valBuf[len(v):]
+				} else {
+					value = string(v)
+				}
 			}
 		}
 
@@ -823,12 +967,25 @@ func readMIMEHeaderBuffered(b *bufio.Reader, maxMemory, maxHeaders int64, skipHo
 			if maxMemory < 0 {
 				cur := int(sp.vEnd) + bytes.IndexByte(peek[sp.vEnd:pos], '\n') + 1
 				b.Discard(cur)
-				return m, haveHost, hostHeader, hostCount, true, errMessageTooLarge
+				if m == nil {
+					m = make(MIMEHeader)
+				}
+				return m, haveHost, hostHeader, hostCount, hasSpaceKey, true, errMessageTooLarge
 			}
 			continue
 		}
 
-		vv := m[key]
+		if m == nil {
+			m = make(MIMEHeader, mapHint)
+		}
+		h := (uint(key[0]) ^ uint(key[len(key)-1])*33 ^ uint(len(key))*17) & 63
+		bit := uint64(1) << h
+		var vv []string
+		if seenMask&bit != 0 {
+			vv = m[key]
+		} else {
+			seenMask |= bit
+		}
 		if vv == nil {
 			const mapEntryOverhead = 200
 			maxMemory -= int64(len(key))
@@ -838,7 +995,7 @@ func readMIMEHeaderBuffered(b *bufio.Reader, maxMemory, maxHeaders int64, skipHo
 		if maxMemory < 0 {
 			cur := int(sp.vEnd) + bytes.IndexByte(peek[sp.vEnd:pos], '\n') + 1
 			b.Discard(cur)
-			return m, haveHost, hostHeader, hostCount, true, errMessageTooLarge
+			return m, haveHost, hostHeader, hostCount, hasSpaceKey, true, errMessageTooLarge
 		}
 		if vv == nil && len(strs) > 0 {
 			vv, strs = strs[:1:1], strs[1:]
@@ -850,7 +1007,10 @@ func readMIMEHeaderBuffered(b *bufio.Reader, maxMemory, maxHeaders int64, skipHo
 	}
 
 	b.Discard(pos)
-	return m, haveHost, hostHeader, hostCount, true, nil
+	if m == nil {
+		m = make(MIMEHeader)
+	}
+	return m, haveHost, hostHeader, hostCount, hasSpaceKey, true, nil
 }
 
 // noValidation is a no-op validation func for readContinuedLineSlice
@@ -1041,9 +1201,6 @@ func canonicalMIMEHeaderKeyString(s string, firstBad int) string {
 		return v
 	}
 	commonHeaderOnce.Do(initCommonHeader)
-	if v := commonHeader[string(a)]; v != "" {
-		return v
-	}
 	return string(a)
 }
 
@@ -1344,12 +1501,18 @@ func validHeaderValueBytes(v []byte) bool {
 // ReadMIMEHeader accepts header keys containing spaces, but does not
 // canonicalize them.
 func canonicalMIMEHeaderKey(a []byte) (_ string, ok bool) {
+	s, _, ok := canonicalMIMEHeaderKeySlab(a, nil)
+	return s, ok
+}
+
+func canonicalMIMEHeaderKeySlab(a []byte, byteSlab *[]byte) (_ string, hasSpace bool, ok bool) {
 	if len(a) == 0 {
-		return "", false
+		return "", false, false
 	}
-	if 'A' <= a[0] && a[0] <= 'Z' {
+	upperStart := 'A' <= a[0] && a[0] <= 'Z'
+	if upperStart {
 		if v := lookupCommonHeader(a); v != "" {
-			return v, true
+			return v, false, true
 		}
 	}
 
@@ -1377,10 +1540,10 @@ func canonicalMIMEHeaderKey(a []byte) (_ string, ok bool) {
 			noCanon = true
 			continue
 		}
-		return string(a), false
+		return string(a), noCanon, false
 	}
 	if noCanon {
-		return string(a), true
+		return allocSlabString(a, byteSlab), true, true
 	}
 
 	if needCanon {
@@ -1398,18 +1561,15 @@ func canonicalMIMEHeaderKey(a []byte) (_ string, ok bool) {
 			a[i] = c
 			upper = c == '-' // for next time
 		}
+		if v := lookupCommonHeader(a); v != "" {
+			return v, false, true
+		}
+	} else if !upperStart {
+		if v := lookupCommonHeader(a); v != "" {
+			return v, false, true
+		}
 	}
-	if v := lookupCommonHeader(a); v != "" {
-		return v, true
-	}
-	commonHeaderOnce.Do(initCommonHeader)
-	// The compiler recognizes m[string(byteSlice)] as a special
-	// case, so a copy of a's bytes into a new string does not
-	// happen in this map lookup:
-	if v := commonHeader[string(a)]; v != "" {
-		return v, true
-	}
-	return string(a), true
+	return allocSlabString(a, byteSlab), false, true
 }
 
 func lookupCommonHeader(a []byte) string {

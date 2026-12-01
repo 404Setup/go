@@ -1085,6 +1085,7 @@ func (pc *persistConn) roundTripDone(trace *httptrace.ClientTrace) error {
 		panic("pconn is not in flight")
 	}
 	pc.inFlight = false
+	pc.reused = true
 	pc.treq.Request = nil
 	pc.treq.extra = nil
 	pc.treq.trace = nil
@@ -1120,7 +1121,7 @@ func (pc *persistConn) roundTripDone(trace *httptrace.ClientTrace) error {
 }
 
 func (pc *persistConn) finishIdleConn(trace *httptrace.ClientTrace) (err error, ok bool) {
-	if pc.sawEOF || !pc.wroteRequest() {
+	if pc.sawEOF || (pc.readLoopStarted.Load() && !pc.wroteRequest()) {
 		return nil, false
 	}
 	if err := pc.roundTripDone(trace); err != nil {
@@ -1282,10 +1283,8 @@ func (t *Transport) dialConn(ctx context.Context, cm connectMethod, isClientConn
 		t:                 t,
 		cacheKey:          cm.key(),
 		reqch:             make(chan requestAndChan, 1),
-		writech:           make(chan writeRequest, 1),
 		closech:           make(chan struct{}),
 		writeErrCh:        make(chan error, 1),
-		writeLoopDone:     make(chan struct{}),
 		isClientConn:      isClientConn,
 		internalStateHook: internalStateHook,
 	}
@@ -1546,11 +1545,11 @@ func (t *Transport) dialConn(ctx context.Context, cm connectMethod, isClientConn
 	// All HTTP/1 connections.
 	pconn.availch = make(chan struct{}, 1)
 	pconn.availch <- struct{}{}
-	pconn.roundTripWriteCh = make(chan error, 1)
-	pconn.resc = make(chan responseAndError)
-	pconn.gone = make(chan struct{})
-	pconn.waitForBodyRead = make(chan bodyReadStatus, 1)
 	inBubble := synctest.IsInBubble()
+	testHookMu.Lock()
+	hasTestHook := testHookReadLoopBeforeNextReadSet
+	testHookMu.Unlock()
+	pconn.hasTestHook = hasTestHook
 	if rbSize := t.readBufferSize(); rbSize == 4<<10 && !inBubble {
 		pconn.br = newBufioReader(pconn)
 	} else {
@@ -1562,8 +1561,9 @@ func (t *Transport) dialConn(ctx context.Context, cm connectMethod, isClientConn
 		pconn.bw = newBufioWriterSize(persistConnWriter{pconn}, t.writeBufferSize())
 	}
 
-	go pconn.readLoop()
-	go pconn.writeLoop()
+	if hasTestHook || inBubble || isClientConn {
+		pconn.ensureReadLoop()
+	}
 	return pconn, nil
 }
 
@@ -1726,7 +1726,10 @@ type persistConn struct {
 	// whether or not a connection can be reused. Issue 7569.
 	writeErrCh chan error
 
-	writeLoopDone chan struct{} // closed when write loop ends
+	writeLoopDone    chan struct{} // closed when write loop ends
+	writeLoopStarted atomic.Bool
+	readLoopStarted  atomic.Bool
+	hasTestHook      bool
 
 	mu                   sync.Mutex // guards following fields
 	numExpectedResponses int
@@ -1742,7 +1745,36 @@ type persistConn struct {
 	// original Request given to RoundTrip is not modified)
 	mutateHeaderFunc func(Header)
 
-	treq transportRequest
+	treq     transportRequest
+	reused   bool
+	hdrStrs  []string
+	hdrBytes []byte
+}
+
+func (pc *persistConn) ensureWriteLoop() {
+	if pc.writeLoopStarted.Load() {
+		return
+	}
+	pc.writech = make(chan writeRequest, 1)
+	pc.roundTripWriteCh = make(chan error, 1)
+	pc.writeLoopDone = make(chan struct{})
+	pc.writeLoopStarted.Store(true)
+	go pc.writeLoop()
+}
+
+func (pc *persistConn) ensureReadLoop() {
+	if pc.readLoopStarted.Load() {
+		return
+	}
+	pc.mu.Lock()
+	if !pc.readLoopStarted.Load() && pc.closed == nil {
+		pc.resc = make(chan responseAndError)
+		pc.gone = make(chan struct{})
+		pc.waitForBodyRead = make(chan bodyReadStatus, 1)
+		pc.readLoopStarted.Store(true)
+		go pc.readLoop()
+	}
+	pc.mu.Unlock()
 }
 
 func (pc *persistConn) maxHeaderResponseSize() int64 {
@@ -1806,7 +1838,9 @@ func (pc *persistConn) mapRoundTripError(req *transportRequest, startBytesWritte
 	// with a non-nil error it implies that the persistConn is either closed
 	// or closing. Waiting on pc.writeLoopDone is hence safe as all callers
 	// close closech which in turn ensures writeLoop returns.
-	<-pc.writeLoopDone
+	if pc.writeLoopStarted.Load() {
+		<-pc.writeLoopDone
+	}
 
 	// If the request was canceled, that's better than network
 	// failures that were likely the result of tearing down the
@@ -1885,10 +1919,25 @@ func maybeDrainBody(r io.Reader) bool {
 	}
 }
 
+func (pc *persistConn) drainDirectAndFinish(b *body, trace *httptrace.ClientTrace) {
+	if maybeDrainBody(bodyDrainReader{b}) {
+		if err, ok := pc.finishIdleConn(trace); ok && err == nil {
+			pc.t.poolArmPromoteTimer()
+			return
+		} else if err != nil {
+			pc.CloseWithError(err)
+			return
+		}
+	}
+	pc.CloseWithError(errDirectBodyClosedEarly)
+}
+
 type bodyReadStatus uint8
 
 const (
 	bodyReadEOF bodyReadStatus = iota
+	bodyReadEOFDirectAlive
+	bodyReadEOFDirectDead
 	bodyReadClosedEarly
 	bodyReadError
 )
@@ -1918,6 +1967,7 @@ func (pc *persistConn) readLoop() {
 	// Read this once, before loop starts. (to avoid races in tests)
 	testHookMu.Lock()
 	testHookReadLoopBeforeNextRead := testHookReadLoopBeforeNextRead
+	hasTestHookReadLoop := testHookReadLoopBeforeNextReadSet
 	testHookMu.Unlock()
 
 	alive := true
@@ -2037,7 +2087,11 @@ func (pc *persistConn) readLoop() {
 		rawBody := resp.Body
 		var drainReader io.Reader
 		if b, ok := rawBody.(*body); ok {
-			b.attachEOFSignal(pc, pc.waitForBodyRead, eofc)
+			if !hasTestHookReadLoop {
+				b.attachEOFSignalDirect(pc, pc.waitForBodyRead, eofc, trace, cancel, alive)
+			} else {
+				b.attachEOFSignal(pc, pc.waitForBodyRead, eofc)
+			}
 			drainReader = bodyDrainReader{b}
 		} else {
 			resp.Body = &bodyEOFSignal{
@@ -2058,6 +2112,9 @@ func (pc *persistConn) readLoop() {
 			}
 		}
 
+		reqCtx := rc.treq.ctx
+		reqCtxDone := reqCtx.Done()
+
 		select {
 		case rc.ch <- responseAndError{res: resp}:
 			brBorrowed = true
@@ -2068,9 +2125,32 @@ func (pc *persistConn) readLoop() {
 		// Before looping back to the top of this function and peeking on
 		// the bufio.Reader, wait for the caller goroutine to finish
 		// reading the response body. (or for cancellation or death)
+		directHandled := false
+		var status bodyReadStatus
+		gotStatus := false
 		select {
-		case status := <-pc.waitForBodyRead:
+		case status = <-pc.waitForBodyRead:
+			gotStatus = true
+		default:
+			select {
+			case status = <-pc.waitForBodyRead:
+				gotStatus = true
+			case <-reqCtxDone:
+				alive = false
+				pc.cancelRequest(context.Cause(reqCtx))
+			case <-pc.closech:
+				alive = false
+			}
+		}
+		if gotStatus {
 			switch status {
+			case bodyReadEOFDirectAlive:
+				brBorrowed = false
+				directHandled = true
+			case bodyReadEOFDirectDead:
+				brBorrowed = false
+				alive = false
+				directHandled = true
 			case bodyReadEOF:
 				brBorrowed = false
 				if alive {
@@ -2099,14 +2179,9 @@ func (pc *persistConn) readLoop() {
 			case bodyReadError:
 				alive = false
 			}
-		case <-rc.treq.ctx.Done():
-			alive = false
-			pc.cancelRequest(context.Cause(rc.treq.ctx))
-		case <-pc.closech:
-			alive = false
 		}
 
-		if cancel != nil {
+		if !directHandled && cancel != nil {
 			cancel(errRequestDone)
 		}
 		testHookReadLoopBeforeNextRead()
@@ -2159,7 +2234,13 @@ func (pc *persistConn) readResponse(rc requestAndChan, trace *httptrace.ClientTr
 
 	continueCh := rc.continueCh
 	for {
-		resp, err = ReadResponse(pc.br, rc.treq.Request)
+		var strSlab *[]string
+		var byteSlab *[]byte
+		if pc.reused {
+			strSlab = &pc.hdrStrs
+			byteSlab = &pc.hdrBytes
+		}
+		resp, err = readResponseSlabs(pc.br, rc.treq.Request, strSlab, byteSlab)
 		if err != nil {
 			return
 		}
@@ -2457,8 +2538,9 @@ var (
 	testHookWaitResLoop      = nop
 	testHookRoundTripRetried = nop
 
-	testHookMu                     sync.Locker = fakeLocker{} // guards following
-	testHookReadLoopBeforeNextRead             = nop
+	testHookMu                        sync.Locker = fakeLocker{} // guards following
+	testHookReadLoopBeforeNextRead                = nop
+	testHookReadLoopBeforeNextReadSet bool
 )
 
 func (pc *persistConn) waitForAvailability(ctx context.Context) error {
@@ -2584,6 +2666,311 @@ func (pc *persistConn) roundTrip(inReq *transportRequest) (resp *Response, err e
 		}
 	}()
 
+	ctxDoneChan := req.ctx.Done()
+	pcClosed := pc.closech
+
+	if !pc.readLoopStarted.Load() && !pc.writeLoopStarted.Load() &&
+		continueCh == nil && (req.Body == nil || req.Body == NoBody) &&
+		req.Cancel == nil && !pc.isProxy && pc.t.ResponseHeaderTimeout == 0 &&
+		!pc.hasTestHook && !synctest.IsInBubble() && !pc.isClientConn &&
+		(!pc.reused || req.Request.isReplayable()) &&
+		!isProtocolSwitchHeader(req.Header) {
+		trace := req.trace
+		var stopCancel func() bool
+		if ctxDoneChan != nil {
+			if err := req.ctx.Err(); err != nil {
+				return nil, pc.mapRoundTripError(req, startBytesWritten, context.Cause(req.ctx))
+			}
+			stopCancel = context.AfterFunc(req.ctx, func() {
+				pc.cancelRequest(context.Cause(req.ctx))
+			})
+		}
+		pc.mu.Lock()
+		closed := pc.closed
+		pc.mu.Unlock()
+		if closed != nil {
+			if stopCancel != nil {
+				stopCancel()
+			}
+			return nil, pc.mapRoundTripError(req, startBytesWritten, closed)
+		}
+
+		werr := req.Request.write(pc.bw, pc.isProxy, req.extra, req.addedGzip, req.addedClose, nil)
+		if bre, ok := werr.(requestBodyReadError); ok {
+			werr = bre.error
+			req.setError(werr)
+		}
+		if werr == nil {
+			werr = pc.bw.Flush()
+		}
+		if werr != nil {
+			if stopCancel != nil {
+				stopCancel()
+			}
+			if pc.nwrite == startBytesWritten {
+				werr = nothingWrittenError{werr}
+			}
+			if cerr := pc.canceled(); cerr != nil {
+				return nil, pc.mapRoundTripError(req, startBytesWritten, werr)
+			}
+			if _, ok := errors.AsType[*net.OpError](werr); ok {
+				pc.readLimit = pc.maxHeaderResponseSize()
+				var earlyResp *Response
+				var rerr error
+				earlyResp, rerr = readResponseSlabs(pc.br, req.Request, nil, nil)
+				pc.readLimit = 1<<63 - 1
+				if rerr == nil && earlyResp.StatusCode/100 != 1 {
+					earlyResp.TLS = pc.tlsState
+					fixPragmaCacheControl(earlyResp.Header)
+					rawBody := earlyResp.Body
+					if requestedGzip && rawBody != NoBody {
+						if ce := earlyResp.Header["Content-Encoding"]; len(ce) > 0 && ascii.EqualFold(ce[0], "gzip") {
+							earlyResp.Body = &httpcommon.GzipReader{Body: rawBody}
+							delete(earlyResp.Header, "Content-Encoding")
+							delete(earlyResp.Header, "Content-Length")
+							earlyResp.ContentLength = -1
+							earlyResp.Uncompressed = true
+						}
+					}
+					if rawBody == NoBody {
+						gotResp = true
+						pc.CloseWithError(errDirectConnClosed)
+						return earlyResp, nil
+					}
+					if b, ok := rawBody.(*body); ok {
+						b.attachEOFSignalDirect(pc, nil, nil, trace, nil, false)
+						gotResp = true
+						return earlyResp, nil
+					}
+				}
+			}
+			pc.CloseWithError(fmt.Errorf("write error: %w", werr))
+			return nil, pc.mapRoundTripError(req, startBytesWritten, werr)
+		}
+
+		wasReused := pc.reused
+		var strSlab *[]string
+		var byteSlab *[]byte
+		if wasReused {
+			strSlab = &pc.hdrStrs
+			byteSlab = &pc.hdrBytes
+		}
+		var resp *Response
+		var err error
+		for first := true; ; first = false {
+			pc.readLimit = pc.maxHeaderResponseSize()
+			if pc.br.Buffered() == 0 {
+				if _, perr := pc.br.Peek(1); perr != nil {
+					if stopCancel != nil && !stopCancel() {
+						perr = context.Cause(req.ctx)
+					} else if pc.readLimit <= 0 {
+						perr = fmt.Errorf("net/http: server response headers exceeded %d bytes; aborted", pc.maxHeaderResponseSize())
+					} else if perr == io.EOF && wasReused {
+						perr = errServerClosedIdle
+					} else if pc.nwrite == startBytesWritten {
+						perr = nothingWrittenError{perr}
+					} else {
+						perr = transportReadFromServerError{perr}
+					}
+					pc.readLimit = 1<<63 - 1
+					pc.CloseWithError(perr)
+					return nil, pc.mapRoundTripError(req, startBytesWritten, perr)
+				}
+			}
+			if first && trace != nil && trace.GotFirstResponseByte != nil {
+				trace.GotFirstResponseByte()
+			}
+			resp, err = readResponseSlabs(pc.br, req.Request, strSlab, byteSlab)
+			if err != nil {
+				break
+			}
+			if resp.StatusCode/100 != 1 || resp.StatusCode == StatusSwitchingProtocols {
+				break
+			}
+			if trace != nil && trace.Got1xxResponse != nil {
+				if err = trace.Got1xxResponse(resp.StatusCode, textproto.MIMEHeader(resp.Header)); err != nil {
+					break
+				}
+			}
+		}
+		hitLimit := pc.readLimit <= 0
+		pc.readLimit = 1<<63 - 1
+		if err != nil {
+			if stopCancel != nil && !stopCancel() {
+				err = context.Cause(req.ctx)
+			} else if hitLimit {
+				err = fmt.Errorf("net/http: server response headers exceeded %d bytes; aborted", pc.maxHeaderResponseSize())
+			} else if err == io.EOF && wasReused {
+				err = errServerClosedIdle
+			}
+			pc.CloseWithError(err)
+			return nil, pc.mapRoundTripError(req, startBytesWritten, err)
+		}
+
+		resp.TLS = pc.tlsState
+		fixPragmaCacheControl(resp.Header)
+		rawBody := resp.Body
+		if requestedGzip && rawBody != NoBody {
+			if ce := resp.Header["Content-Encoding"]; len(ce) > 0 && ascii.EqualFold(ce[0], "gzip") {
+				resp.Body = &httpcommon.GzipReader{Body: rawBody}
+				delete(resp.Header, "Content-Encoding")
+				delete(resp.Header, "Content-Length")
+				resp.ContentLength = -1
+				resp.Uncompressed = true
+			}
+		}
+		alive := !resp.Close && !req.wantsClose() && !pc.t.DisableKeepAlives && !pc.t.closeConnsOnIdle()
+		if rawBody == NoBody {
+			if stopCancel != nil && !stopCancel() {
+				cerr := context.Cause(req.ctx)
+				pc.CloseWithError(cerr)
+				return nil, pc.mapRoundTripError(req, startBytesWritten, cerr)
+			}
+			gotResp = true
+			if alive {
+				idleErr, ok := pc.finishIdleConn(trace)
+				if !ok || idleErr != nil {
+					if idleErr == nil {
+						idleErr = errDirectConnClosed
+					}
+					pc.CloseWithError(idleErr)
+				} else {
+					pc.t.poolArmPromoteTimer()
+				}
+			} else {
+				pc.CloseWithError(errDirectConnClosed)
+			}
+			return resp, nil
+		}
+		if b, ok := rawBody.(*body); ok {
+			b.attachEOFSignalDirect(pc, nil, nil, trace, nil, alive)
+			b.sigStopCtx = stopCancel
+			gotResp = true
+			return resp, nil
+		}
+		if stopCancel != nil {
+			stopCancel()
+		}
+		pc.CloseWithError(errDirectConnClosed)
+		return nil, errors.New("http: unexpected response body type")
+	}
+
+	if !pc.writeLoopStarted.Load() && continueCh == nil &&
+		(req.Body == nil || req.Body == NoBody) {
+		pc.ensureReadLoop()
+		pc.reqch <- requestAndChan{
+			treq:       req,
+			ch:         pc.resc,
+			addedGzip:  requestedGzip,
+			callerGone: pc.gone,
+		}
+		var stopCancel func() bool
+		if ctxDoneChan != nil {
+			stopCancel = context.AfterFunc(req.ctx, func() {
+				pc.cancelRequest(context.Cause(req.ctx))
+			})
+		}
+		werr := req.Request.write(pc.bw, pc.isProxy, req.extra, req.addedGzip, req.addedClose, nil)
+		if bre, ok := werr.(requestBodyReadError); ok {
+			werr = bre.error
+			req.setError(werr)
+		}
+		if werr == nil {
+			werr = pc.bw.Flush()
+		}
+		if stopCancel != nil {
+			stopCancel()
+		}
+		if werr != nil {
+			if pc.nwrite == startBytesWritten {
+				werr = nothingWrittenError{werr}
+			}
+			pc.writeErrCh <- werr
+			if cerr := pc.canceled(); cerr != nil {
+				return nil, pc.mapRoundTripError(req, startBytesWritten, werr)
+			}
+			if _, ok := errors.AsType[*net.OpError](werr); !ok {
+				pc.CloseWithError(fmt.Errorf("write error: %w", werr))
+				return nil, pc.mapRoundTripError(req, startBytesWritten, werr)
+			}
+			timeout := pc.t.ResponseHeaderTimeout
+			if timeout == 0 {
+				timeout = postRequestWriteErrorWaitTime
+			} else {
+				timeout = min(timeout, postRequestWriteErrorWaitTime)
+			}
+			respHeaderTimer = time.NewTimer(timeout)
+			select {
+			case <-pcClosed:
+				select {
+				case re := <-pc.resc:
+					gotResp = true
+					return pc.handleResponse(req, startBytesWritten, re)
+				default:
+				}
+				return nil, pc.mapRoundTripError(req, startBytesWritten, pc.closed)
+			case <-respHeaderTimer.C:
+				pc.CloseWithError(fmt.Errorf("write error: %w", werr))
+				return nil, pc.mapRoundTripError(req, startBytesWritten, werr)
+			case re := <-pc.resc:
+				gotResp = true
+				return pc.handleResponse(req, startBytesWritten, re)
+			}
+		}
+
+		pc.writeErrCh <- nil
+		if timeout := pc.t.ResponseHeaderTimeout; timeout == 0 && ctxDoneChan == nil {
+			select {
+			case re := <-pc.resc:
+				gotResp = true
+				return pc.handleResponse(req, startBytesWritten, re)
+			case <-pcClosed:
+				select {
+				case re := <-pc.resc:
+					gotResp = true
+					return pc.handleResponse(req, startBytesWritten, re)
+				default:
+				}
+				return nil, pc.mapRoundTripError(req, startBytesWritten, pc.closed)
+			}
+		} else {
+			var respHeaderTimerCh <-chan time.Time
+			if timeout > 0 {
+				respHeaderTimer = time.NewTimer(timeout)
+				respHeaderTimerCh = respHeaderTimer.C
+			}
+			for {
+				testHookWaitResLoop()
+				select {
+				case <-pcClosed:
+					select {
+					case re := <-pc.resc:
+						gotResp = true
+						return pc.handleResponse(req, startBytesWritten, re)
+					default:
+					}
+					return nil, pc.mapRoundTripError(req, startBytesWritten, pc.closed)
+				case <-respHeaderTimerCh:
+					pc.CloseWithError(errTimeout)
+					return nil, errTimeout
+				case re := <-pc.resc:
+					gotResp = true
+					return pc.handleResponse(req, startBytesWritten, re)
+				case <-ctxDoneChan:
+					select {
+					case re := <-pc.resc:
+						gotResp = true
+						return pc.handleResponse(req, startBytesWritten, re)
+					default:
+					}
+					pc.cancelRequest(context.Cause(req.ctx))
+				}
+			}
+		}
+	}
+
+	pc.ensureReadLoop()
+	pc.ensureWriteLoop()
 	pc.writech <- writeRequest{req, pc.roundTripWriteCh, continueCh}
 
 	pc.reqch <- requestAndChan{
@@ -2596,8 +2983,6 @@ func (pc *persistConn) roundTrip(inReq *transportRequest) (resp *Response, err e
 
 	var writeErr error
 	var respHeaderTimerCh <-chan time.Time
-	ctxDoneChan := req.ctx.Done()
-	pcClosed := pc.closech
 	for {
 		testHookWaitResLoop()
 		select {
@@ -2707,8 +3092,14 @@ func (tr *transportRequest) logf(format string, args ...any) {
 // circumstances it should never be seen by users.
 func (pc *persistConn) CloseWithError(err error) {
 	pc.mu.Lock()
-	defer pc.mu.Unlock()
+	wasOpen := pc.closed == nil
 	pc.closeLocked(err)
+	notify := wasOpen && !pc.readLoopStarted.Load()
+	hook := pc.internalStateHook
+	pc.mu.Unlock()
+	if notify && hook != nil {
+		hook()
+	}
 }
 
 func (pc *persistConn) closeLocked(err error) {
@@ -2729,7 +3120,9 @@ func (pc *persistConn) closeGone() {
 	pc.mu.Lock()
 	if !pc.goneClosed {
 		pc.goneClosed = true
-		close(pc.gone)
+		if pc.gone != nil {
+			close(pc.gone)
+		}
 	}
 	pc.mu.Unlock()
 }

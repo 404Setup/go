@@ -161,6 +161,10 @@ type responseWithBody struct {
 }
 
 func ReadResponse(r *bufio.Reader, req *Request) (*Response, error) {
+	return readResponseSlabs(r, req, nil, nil)
+}
+
+func readResponseSlabs(r *bufio.Reader, req *Request, strSlab *[]string, byteSlab *[]byte) (*Response, error) {
 	// Parse the first line of the response.
 	lineBytes, err := readLineBytes(r)
 	if err != nil {
@@ -238,7 +242,7 @@ func ReadResponse(r *bufio.Reader, req *Request) (*Response, error) {
 	}
 
 	// Parse the response headers.
-	mimeHeader, _, _, _, handled, err := readMIMEHeaderFast(r, math.MaxInt64, math.MaxInt64, false)
+	mimeHeader, _, _, _, _, handled, err := readMIMEHeaderFastSlabs(r, math.MaxInt64, math.MaxInt64, false, strSlab, byteSlab)
 	if !handled {
 		tp := newTextprotoReader(r)
 		mimeHeader, err = tp.ReadMIMEHeader()

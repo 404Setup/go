@@ -191,7 +191,10 @@ type writeResHeaders struct {
 	httpResCode int      // 0 means no ":status" line
 	h           Header   // may be nil
 	trailers    []string // if non-nil, which keys of h to write. nil means all.
+	data        []byte   // optional small final DATA payload (points into stream.inlineData)
 	endStream   bool
+	handlerDone bool
+	noDoneWait  bool
 
 	date          string
 	contentType   string

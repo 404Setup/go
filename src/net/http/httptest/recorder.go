@@ -43,9 +43,10 @@ type ResponseRecorder struct {
 	// Flushed is whether the Handler called Flush.
 	Flushed bool
 
-	result      *http.Response // cache of Result's return value
-	snapHeader  http.Header    // snapshot of HeaderMap at first Write
-	wroteHeader bool
+	result          *http.Response // cache of Result's return value
+	snapHeader      http.Header    // snapshot of HeaderMap at first Write
+	snapHeaderEmpty bool
+	wroteHeader     bool
 }
 
 // NewRecorder returns an initialized [ResponseRecorder].
@@ -176,10 +177,12 @@ func (rw *ResponseRecorder) WriteHeader(code int) {
 	checkWriteHeaderCode(code)
 	rw.Code = code
 	rw.wroteHeader = true
-	if rw.HeaderMap == nil {
-		rw.HeaderMap = make(http.Header)
+	if len(rw.HeaderMap) == 0 {
+		rw.snapHeader = nil
+		rw.snapHeaderEmpty = true
+	} else {
+		rw.snapHeader = rw.HeaderMap.Clone()
 	}
-	rw.snapHeader = rw.HeaderMap.Clone()
 }
 
 // Flush implements [http.Flusher]. To test whether Flush was
@@ -227,7 +230,11 @@ func (rw *ResponseRecorder) Result() *http.Response {
 		return rw.result
 	}
 	if rw.snapHeader == nil {
-		rw.snapHeader = rw.HeaderMap.Clone()
+		if rw.snapHeaderEmpty || rw.HeaderMap == nil {
+			rw.snapHeader = make(http.Header)
+		} else {
+			rw.snapHeader = rw.HeaderMap.Clone()
+		}
 	}
 	res := &http.Response{
 		Proto:      "HTTP/1.1",

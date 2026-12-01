@@ -345,6 +345,11 @@ type conn struct {
 	lazyConnCtx     context.Context
 	baseCtx         serverConnContext
 	cr              connReader
+	reused          bool
+	idleWatched     bool
+	idleState       atomic.Uint64
+	hdrStrs         []string
+	hdrBytes        []byte
 }
 
 func (c *conn) hijacked() bool {
@@ -983,6 +988,14 @@ type readResult struct {
 // trigger a CloseNotifier channel.
 // After a Handler has hijacked the conn and exited, connReader behaves like a
 // proxy for the net.Conn and the aforementioned behavior is bypassed.
+const (
+	crStateActive uint32 = 1 << iota
+	crStateBgReady
+	crStateBgWanted
+	crStateInRead
+	crStateHasCtx
+)
+
 type connReader struct {
 	rwc net.Conn // rwc is the underlying network connection.
 
@@ -995,11 +1008,12 @@ type connReader struct {
 	byteBuf      [1]byte
 	hasByte      bool
 	inRead       bool
-	aborted      bool        // set true before conn.rwc deadline is set to past
-	probing      atomic.Bool // set true during conn.serve's idle probe read, when a timeout is expected
-	reqActive    bool        // set true while a request handler is active
-	bgReadReady  bool        // set true when request body has reached EOF
-	bgReadWanted bool        // set true when request context, CloseNotify, or streaming write needs disconnect detection
+	aborted      bool          // set true before conn.rwc deadline is set to past
+	probing      atomic.Bool   // set true during conn.serve's idle probe read, when a timeout is expected
+	state        atomic.Uint32 // mirrors reqActive, bgReadReady, bgReadWanted, inRead, reqCtx!=nil for lock-free fast path
+	reqActive    bool          // set true while a request handler is active
+	bgReadReady  bool          // set true when request body has reached EOF
+	bgReadWanted bool          // set true when request context, CloseNotify, or streaming write needs disconnect detection
 }
 
 func (cr *connReader) lock() {
@@ -1015,20 +1029,48 @@ func (cr *connReader) releaseConn() {
 }
 
 func (cr *connReader) beginRequest(bodyAtEOF bool) {
+	newSt := crStateActive
+	if bodyAtEOF {
+		newSt |= crStateBgReady
+	}
+	if cr.state.CompareAndSwap(0, newSt) {
+		return
+	}
 	cr.lock()
 	cr.reqActive = true
 	cr.bgReadReady = bodyAtEOF
 	cr.bgReadWanted = false
+	for {
+		old := cr.state.Load()
+		next := (old & crStateInRead) | newSt
+		if cr.state.CompareAndSwap(old, next) {
+			break
+		}
+	}
 	cr.unlock()
 }
 
 func (cr *connReader) onBodyHitEOF() {
+	for {
+		st := cr.state.Load()
+		if st&crStateActive == 0 {
+			return
+		}
+		if st&(crStateBgWanted|crStateInRead) != 0 {
+			break
+		}
+		if cr.state.CompareAndSwap(st, st|crStateBgReady) {
+			return
+		}
+	}
 	cr.lock()
 	defer cr.unlock()
-	if !cr.reqActive {
+	if cr.state.Load()&crStateActive == 0 {
 		return
 	}
+	cr.reqActive = true
 	cr.bgReadReady = true
+	cr.state.Or(crStateBgReady)
 	if cr.bgReadWanted && !cr.inRead {
 		cr.startBackgroundReadLocked()
 	}
@@ -1037,9 +1079,15 @@ func (cr *connReader) onBodyHitEOF() {
 func (cr *connReader) maybeStartBackgroundRead() {
 	cr.lock()
 	defer cr.unlock()
-	if !cr.reqActive {
+	newSt := cr.state.Or(crStateBgWanted)
+	if newSt&crStateActive == 0 {
+		if !cr.bgReadWanted {
+			cr.state.And(^crStateBgWanted)
+		}
 		return
 	}
+	cr.reqActive = true
+	cr.bgReadReady = newSt&crStateBgReady != 0
 	cr.bgReadWanted = true
 	if cr.bgReadReady && !cr.inRead {
 		cr.startBackgroundReadLocked()
@@ -1049,11 +1097,20 @@ func (cr *connReader) maybeStartBackgroundRead() {
 func (cr *connReader) lazyServerRequestContext(scc *serverConnContext) (context.Context, context.CancelFunc) {
 	cr.lock()
 	defer cr.unlock()
-	if !cr.reqActive || cr.conn == nil {
+	newSt := cr.state.Or(crStateHasCtx | crStateBgWanted)
+	if newSt&crStateActive == 0 || cr.conn == nil {
+		if cr.reqCtx == nil {
+			cr.state.And(^crStateHasCtx)
+		}
+		if !cr.bgReadWanted {
+			cr.state.And(^crStateBgWanted)
+		}
 		ctx, cancel := context.WithCancel(scc)
 		cancel()
 		return ctx, nil
 	}
+	cr.reqActive = true
+	cr.bgReadReady = newSt&crStateBgReady != 0
 	if cr.reqCtx != nil {
 		return cr.reqCtx, cr.reqCancel
 	}
@@ -1078,6 +1135,15 @@ func (cr *connReader) lazyServerRequestContext(scc *serverConnContext) (context.
 }
 
 func (cr *connReader) cancelReqCtx() (inRead bool) {
+	for {
+		st := cr.state.Load()
+		if st&(crStateBgWanted|crStateInRead|crStateHasCtx) != 0 {
+			break
+		}
+		if cr.state.CompareAndSwap(st, 0) {
+			return false
+		}
+	}
 	cr.lock()
 	cr.reqActive = false
 	cr.bgReadReady = false
@@ -1086,6 +1152,7 @@ func (cr *connReader) cancelReqCtx() (inRead bool) {
 	cancel := cr.reqCancel
 	cr.reqCancel = nil
 	inRead = cr.inRead
+	cr.state.And(crStateInRead)
 	cr.unlock()
 	if cancel != nil {
 		cancel()
@@ -1125,6 +1192,7 @@ func (cr *connReader) startBackgroundReadLocked() {
 		return
 	}
 	cr.inRead = true
+	cr.state.Or(crStateInRead)
 	cr.conn.clearReadDeadline()
 	startBgRead(cr)
 }
@@ -1165,6 +1233,7 @@ func (cr *connReader) backgroundRead() {
 	}
 	cr.aborted = false
 	cr.inRead = false
+	cr.state.And(^crStateInRead)
 	cond := cr.cond
 	cr.unlock()
 	if cond != nil {
@@ -1197,10 +1266,12 @@ func (cr *connReader) waitReadable() (readable bool) {
 		return true
 	}
 	cr.inRead = true
+	cr.state.Or(crStateInRead)
 	cr.unlock()
 	n, err := cr.rwc.Read(cr.byteBuf[:])
 	cr.lock()
 	cr.inRead = false
+	cr.state.And(^crStateInRead)
 	if n == 1 {
 		cr.hasByte = true
 	}
@@ -1335,11 +1406,13 @@ func (cr *connReader) Read(p []byte) (n int, err error) {
 		return 1, nil
 	}
 	cr.inRead = true
+	cr.state.Or(crStateInRead)
 	cr.unlock()
 	n, err = cr.rwc.Read(p)
 
 	cr.lock()
 	cr.inRead = false
+	cr.state.And(^crStateInRead)
 	if err != nil {
 		cr.handleReadErrorLocked(err)
 	}
@@ -1651,7 +1724,13 @@ func (c *conn) readRequest(ctx context.Context) (w *response, err error) {
 		peek, _ := c.bufr.Peek(4) // ReadRequest will get err below
 		c.bufr.Discard(numLeadingCRorLF(peek))
 	}
-	req, haveHost, hostHeader, err := readRequestLimit(c.bufr, int64(c.server.maxHeaderValueCount()), true)
+	var strSlab *[]string
+	var byteSlab *[]byte
+	if c.reused {
+		strSlab = &c.hdrStrs
+		byteSlab = &c.hdrBytes
+	}
+	req, haveHost, hostHeader, hasSpaceKey, err := readRequestLimitSlabs(c.bufr, int64(c.server.maxHeaderValueCount()), true, strSlab, byteSlab)
 	if err != nil {
 		if c.r.hitReadLimit() {
 			return nil, errTooLarge
@@ -1667,7 +1746,7 @@ func (c *conn) readRequest(ctx context.Context) (w *response, err error) {
 	c.r.setInfiniteReadLimit()
 
 	isH2Upgrade := req.isH2Upgrade()
-	if len(req.Header) > 0 {
+	if hasSpaceKey && len(req.Header) > 0 {
 		for k := range req.Header {
 			if strings.IndexByte(k, ' ') >= 0 {
 				return nil, badRequestError("invalid header name")
@@ -2855,6 +2934,9 @@ func (c *conn) serve(ctx context.Context) {
 	ctx = &c.baseCtx
 	var inFlightResponse *response
 	defer func() {
+		if c.idleWatched {
+			c.server.unregisterIdleWatch(c)
+		}
 		if inFlightResponse != nil {
 			inFlightResponse.cancelCtx()
 			inFlightResponse.disableWriteContinue(true)
@@ -2971,6 +3053,8 @@ func (c *conn) serve(ctx context.Context) {
 
 	c.bufw = newBufioWriterSize(checkConnErrorWriter{c}, 4<<10)
 
+	var idleWaitSeq uint64 = 1
+	inBubble := synctest.IsInBubble()
 	for {
 		w, err := c.readRequest(ctx)
 		if c.r.remain != c.server.initialReadLimitSize() {
@@ -3096,8 +3180,51 @@ func (c *conn) serve(ctx context.Context) {
 			return
 		}
 		putResponse(w)
+		c.reused = true
 
 		if c.bufr.Buffered() < 4 {
+			if d := c.server.idleTimeout(); d == 0 && !inBubble {
+				c.clearReadDeadline()
+				if !c.idleWatched {
+					c.idleWatched = true
+					c.server.registerIdleWatch(c)
+				}
+				seq := idleWaitSeq
+				idleWaitSeq += 2
+				c.idleState.Store(seq)
+				c.r.setProbing(true)
+				_, peekErr := c.bufr.Peek(4)
+				c.r.setProbing(false)
+				reaped := !c.idleState.CompareAndSwap(seq, 0)
+				if reaped {
+					c.setReadDeadline(time.Time{})
+					c.idleState.Store(0)
+					if isNetTimeoutError(peekErr) {
+						if c.bufr.Buffered() == 0 && c.bufw.Buffered() == 0 {
+							putBufioReader(c.bufr)
+							c.bufr = nil
+							putBufioWriter(c.bufw)
+							c.bufw = nil
+							if !c.r.waitReadable() {
+								return
+							}
+							c.bufr = newBufioReader(c.r)
+							c.bufw = newBufioWriterSize(checkConnErrorWriter{c}, 4<<10)
+						}
+						_, peekErr = c.bufr.Peek(4)
+					}
+				}
+				if peekErr != nil {
+					return
+				}
+				if d := c.server.readHeaderTimeout(); d > 0 {
+					c.setReadDeadline(time.Now().Add(d))
+				} else if reaped {
+					c.clearReadDeadline()
+				}
+				continue
+			}
+
 			now := time.Now()
 			var idleDeadline time.Time
 			if d := c.server.idleTimeout(); d > 0 {
@@ -3850,6 +3977,10 @@ func isCleanEscapedMuxPath(p string) bool {
 	prevSlash := true
 	for i := 1; i < len(p); i++ {
 		c := p[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			prevSlash = false
+			continue
+		}
 		if !cleanPathTable[c] {
 			return false
 		}
@@ -3867,10 +3998,10 @@ func isCleanEscapedMuxPath(p string) bool {
 // after the redirect.
 func (mux *ServeMux) findHandler(r *Request) (h Handler, patStr string, _ *pattern, matches []string) {
 	var n *routingNode
-	host := r.URL.Host
-	var escapedPath, path string
+	var host, escapedPath, path string
 	// CONNECT requests are not canonicalized.
 	if r.Method == "CONNECT" {
+		host = r.URL.Host
 		escapedPath = r.URL.EscapedPath()
 		path = escapedPath
 		// If r.URL.Path is /tree and its handler is not registered,
@@ -3887,14 +4018,46 @@ func (mux *ServeMux) findHandler(r *Request) (h Handler, patStr string, _ *patte
 	} else {
 		// All other requests have any port stripped and path cleaned
 		// before passing to mux.handler.
-		host = stripHostPort(r.Host)
-		if r.URL.RawPath == "" && isCleanEscapedMuxPath(r.URL.Path) {
-			escapedPath = r.URL.Path
-			path = escapedPath
+		cleanPathOK := r.URL.RawPath == "" && isCleanEscapedMuxPath(r.URL.Path)
+		if cleanPathOK {
+			path = r.URL.Path
+			if tree := mux.snap.Load(); tree != nil {
+				checkedGetStatic := false
+				if st := tree.emptyMethodStatic; st != nil {
+					if l := st.lookup(path); l != nil {
+						return l.handler, l.patStr, l.pattern, nil
+					}
+					if st.only && (path[len(path)-1] == '/' || st.lookup(path+"/") == nil) {
+						return NotFoundHandler(), "", nil, nil
+					}
+				} else if st := tree.getMethodStatic; st != nil && (r.Method == "GET" || r.Method == "HEAD") {
+					if l := st.lookup(path); l != nil {
+						return l.handler, l.patStr, l.pattern, nil
+					}
+					checkedGetStatic = true
+				}
+				if tree.noHost {
+					var redirPath string
+					n, matches, redirPath = mux.matchOrRedirectSkipStatic("", r.Method, path, r.URL, checkedGetStatic)
+					if redirPath != "" {
+						urlStr, _ := urlFromEscaped(redirPath, r.URL.RawQuery)
+						return RedirectHandler(urlStr, StatusTemporaryRedirect), n.patStr, nil, nil
+					}
+					if n == nil {
+						if allow := mux.allowHeader("", path); allow != "" {
+							return methodNotAllowedHandler(allow), "", nil, nil
+						}
+						return NotFoundHandler(), "", nil, nil
+					}
+					return n.handler, n.patStr, n.pattern, matches
+				}
+			}
+			escapedPath = path
 		} else {
 			escapedPath = r.URL.EscapedPath()
 			path = cleanPath(escapedPath)
 		}
+		host = stripHostPort(r.Host)
 
 		// If the given path is /tree and its handler is not registered,
 		// redirect for /tree/.
@@ -3902,13 +4065,13 @@ func (mux *ServeMux) findHandler(r *Request) (h Handler, patStr string, _ *patte
 		n, matches, redirPath = mux.matchOrRedirect(host, r.Method, path, r.URL)
 		if redirPath != "" {
 			urlStr, _ := urlFromEscaped(redirPath, r.URL.RawQuery)
-			return RedirectHandler(urlStr, StatusTemporaryRedirect), n.pattern.String(), nil, nil
+			return RedirectHandler(urlStr, StatusTemporaryRedirect), n.patStr, nil, nil
 		}
 		if path != escapedPath {
 			// Redirect to cleaned path.
 			patStr := ""
 			if n != nil {
-				patStr = n.pattern.String()
+				patStr = n.patStr
 			}
 			urlStr, _ := urlFromEscaped(path, r.URL.RawQuery)
 			return RedirectHandler(urlStr, StatusTemporaryRedirect), patStr, nil, nil
@@ -3923,7 +4086,7 @@ func (mux *ServeMux) findHandler(r *Request) (h Handler, patStr string, _ *patte
 		}
 		return NotFoundHandler(), "", nil, nil
 	}
-	return n.handler, n.pattern.String(), n.pattern, matches
+	return n.handler, n.patStr, n.pattern, matches
 }
 
 type methodNotAllowedHandler string
@@ -3940,11 +4103,15 @@ func (allow methodNotAllowedHandler) ServeHTTP(w ResponseWriter, r *Request) {
 // after appending "/" to the path. If that second match succeeds, the last
 // return value is the escaped path to redirect to.
 func (mux *ServeMux) matchOrRedirect(host, method, path string, u *url.URL) (_ *routingNode, matches []string, redirectPath string) {
+	return mux.matchOrRedirectSkipStatic(host, method, path, u, false)
+}
+
+func (mux *ServeMux) matchOrRedirectSkipStatic(host, method, path string, u *url.URL, skipGetStatic bool) (_ *routingNode, matches []string, redirectPath string) {
 	tree := mux.snap.Load()
 	if tree == nil {
 		return mux.matchOrRedirectSlow(host, method, path, u)
 	}
-	n, matches := tree.match(host, method, path)
+	n, matches := tree.matchInto(host, method, path, skipGetStatic)
 	// We can terminate here if any of the following is true:
 	// - We have an exact match already.
 	// - We were asked not to try trailing slash redirection.
@@ -4442,6 +4609,106 @@ type Server struct {
 	h3Server      http3Server
 
 	listenerGroup sync.WaitGroup
+
+	firstListener  *net.Listener
+	firstConn      *conn
+	defaultRootCtx serverBaseContext
+
+	idleReaperMu   sync.Mutex
+	idleWatchConns map[*conn]struct{}
+	idleReaperStop chan struct{}
+	idleReaperDone chan struct{}
+}
+
+type serverBaseContext struct {
+	context.Context
+	srv *Server
+}
+
+func (c *serverBaseContext) Value(key any) any {
+	if key == ServerContextKey {
+		return c.srv
+	}
+	return c.Context.Value(key)
+}
+
+func (s *Server) registerIdleWatch(c *conn) {
+	s.idleReaperMu.Lock()
+	if s.idleWatchConns == nil {
+		s.idleWatchConns = make(map[*conn]struct{})
+	}
+	s.idleWatchConns[c] = struct{}{}
+	if s.idleReaperStop == nil {
+		stopCh := make(chan struct{})
+		doneCh := make(chan struct{})
+		s.idleReaperStop = stopCh
+		s.idleReaperDone = doneCh
+		go s.runIdleReaper(stopCh, doneCh)
+	}
+	s.idleReaperMu.Unlock()
+}
+
+func (s *Server) unregisterIdleWatch(c *conn) {
+	s.idleReaperMu.Lock()
+	delete(s.idleWatchConns, c)
+	var stopCh, doneCh chan struct{}
+	if len(s.idleWatchConns) == 0 && s.idleReaperStop != nil {
+		stopCh = s.idleReaperStop
+		doneCh = s.idleReaperDone
+		s.idleReaperStop = nil
+		s.idleReaperDone = nil
+	}
+	s.idleReaperMu.Unlock()
+	if stopCh != nil {
+		close(stopCh)
+		<-doneCh
+	}
+}
+
+func (s *Server) runIdleReaper(stopCh, doneCh chan struct{}) {
+	defer close(doneCh)
+	ticker := time.NewTicker(idleBufsReleaseDelay / 2)
+	defer ticker.Stop()
+
+	lastSeq := make(map[*conn]uint64)
+	var snapshot []*conn
+	for {
+		select {
+		case <-stopCh:
+			return
+		case <-ticker.C:
+			snapshot = snapshot[:0]
+			s.idleReaperMu.Lock()
+			for c := range s.idleWatchConns {
+				snapshot = append(snapshot, c)
+			}
+			s.idleReaperMu.Unlock()
+
+			// Clear stale entries from lastSeq if snapshot shrank noticeably.
+			if len(lastSeq) > len(snapshot)*2+8 {
+				clear(lastSeq)
+			}
+
+			for _, c := range snapshot {
+				cur := c.idleState.Load()
+				if cur&1 == 0 {
+					delete(lastSeq, c)
+					continue
+				}
+				if prev, ok := lastSeq[c]; ok && prev == cur {
+					c.deadlineMu.Lock()
+					if c.idleState.CompareAndSwap(cur, cur+1) {
+						c.readDeadlineSet.Store(true)
+						_ = c.rwc.SetReadDeadline(aLongTimeAgo)
+					}
+					c.deadlineMu.Unlock()
+					delete(lastSeq, c)
+				} else {
+					lastSeq[c] = cur
+				}
+			}
+		}
+	}
 }
 
 // Close immediately closes all active net.Listeners and any
@@ -4472,6 +4739,10 @@ func (s *Server) Close() error {
 	s.listenerGroup.Wait()
 	s.mu.Lock()
 
+	if c := s.firstConn; c != nil {
+		c.rwc.Close()
+		s.firstConn = nil
+	}
 	for c := range s.activeConn {
 		c.rwc.Close()
 		delete(s.activeConn, c)
@@ -4513,6 +4784,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 
 	s.mu.Lock()
 	lnerr := s.closeListenersLocked()
+	if s.h2 != nil {
+		go s.h2.GracefulShutdown()
+	}
 	for _, f := range s.onShutdown {
 		go f()
 	}
@@ -4573,7 +4847,7 @@ func (s *Server) closeIdleConns() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	quiescent := true
-	for c := range s.activeConn {
+	closeIfIdle := func(c *conn) bool {
 		st, unixSec := c.getState()
 		// Issue 22682: treat StateNew connections as if
 		// they're idle if we haven't read the first request's
@@ -4584,17 +4858,35 @@ func (s *Server) closeIdleConns() bool {
 		if st != StateIdle || unixSec == 0 {
 			// Assume unixSec == 0 means it's a very new
 			// connection, without state set yet.
-			quiescent = false
-			continue
+			return false
 		}
 		c.rwc.Close()
-		delete(s.activeConn, c)
+		return true
+	}
+	if c := s.firstConn; c != nil {
+		if closeIfIdle(c) {
+			s.firstConn = nil
+		} else {
+			quiescent = false
+		}
+	}
+	for c := range s.activeConn {
+		if closeIfIdle(c) {
+			delete(s.activeConn, c)
+		} else {
+			quiescent = false
+		}
 	}
 	return quiescent
 }
 
 func (s *Server) closeListenersLocked() error {
 	var err error
+	if ln := s.firstListener; ln != nil {
+		if cerr := (*ln).Close(); cerr != nil && err == nil {
+			err = cerr
+		}
+	}
 	for ln := range s.listeners {
 		if cerr := (*ln).Close(); cerr != nil && err == nil {
 			err = cerr
@@ -4794,17 +5086,18 @@ func (s *Server) Serve(l net.Listener) error {
 	}
 	defer s.trackListener(&l, false)
 
-	baseCtx := context.Background()
+	var ctx context.Context
 	if s.BaseContext != nil {
-		baseCtx = s.BaseContext(origListener)
+		baseCtx := s.BaseContext(origListener)
 		if baseCtx == nil {
 			panic("BaseContext returned a nil context")
 		}
+		ctx = context.WithValue(baseCtx, ServerContextKey, s)
+	} else {
+		ctx = &s.defaultRootCtx
 	}
 
 	var tempDelay time.Duration // how long to sleep on accept failure
-
-	ctx := context.WithValue(baseCtx, ServerContextKey, s)
 	for {
 		rw, err := l.Accept()
 		if err != nil {
@@ -5042,17 +5335,28 @@ func adjustNextProtos(nextProtos []string, protos Protocols) []string {
 func (s *Server) trackListener(ln *net.Listener, add bool) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.listeners == nil {
-		s.listeners = make(map[*net.Listener]struct{})
+	if s.defaultRootCtx.srv == nil {
+		s.defaultRootCtx = serverBaseContext{Context: context.Background(), srv: s}
 	}
 	if add {
 		if s.shuttingDown() {
 			return false
 		}
-		s.listeners[ln] = struct{}{}
+		if s.firstListener == nil {
+			s.firstListener = ln
+		} else {
+			if s.listeners == nil {
+				s.listeners = make(map[*net.Listener]struct{})
+			}
+			s.listeners[ln] = struct{}{}
+		}
 		s.listenerGroup.Add(1)
 	} else {
-		delete(s.listeners, ln)
+		if s.firstListener == ln {
+			s.firstListener = nil
+		} else {
+			delete(s.listeners, ln)
+		}
 		s.listenerGroup.Done()
 	}
 	return true
@@ -5060,15 +5364,23 @@ func (s *Server) trackListener(ln *net.Listener, add bool) bool {
 
 func (s *Server) trackConn(c *conn, add bool) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.activeConn == nil {
-		s.activeConn = make(map[*conn]struct{})
-	}
 	if add {
-		s.activeConn[c] = struct{}{}
+		if s.firstConn == nil {
+			s.firstConn = c
+		} else {
+			if s.activeConn == nil {
+				s.activeConn = make(map[*conn]struct{})
+			}
+			s.activeConn[c] = struct{}{}
+		}
 	} else {
-		delete(s.activeConn, c)
+		if s.firstConn == c {
+			s.firstConn = nil
+		} else {
+			delete(s.activeConn, c)
+		}
 	}
+	s.mu.Unlock()
 }
 
 func (s *Server) idleTimeout() time.Duration {

@@ -84,9 +84,19 @@ func EncodeHeaders(ctx context.Context, param EncodeHeadersParam, headerf func(n
 	if host == "" {
 		host = req.URL.Host
 	}
-	host, err := httpguts.PunycodeHostPort(host)
-	if err != nil {
-		return res, err
+	isASCIIHost := true
+	for i := 0; i < len(host); i++ {
+		if host[i] >= 0x80 {
+			isASCIIHost = false
+			break
+		}
+	}
+	if !isASCIIHost {
+		var err error
+		host, err = httpguts.PunycodeHostPort(host)
+		if err != nil {
+			return res, err
+		}
 	}
 	if !httpguts.ValidHostHeader(host) {
 		return res, errors.New("invalid Host header")
@@ -109,7 +119,11 @@ func EncodeHeaders(ctx context.Context, param EncodeHeadersParam, headerf func(n
 	// Validate the path, except for non-extended CONNECT requests which have no path.
 	var path string
 	if !isNormalConnect {
-		path = req.URL.RequestURI()
+		if req.URL.Opaque == "" && req.URL.RawPath == "" && req.URL.RawQuery == "" && !req.URL.ForceQuery && (req.URL.Path == "" || req.URL.Path == "/") {
+			path = "/"
+		} else {
+			path = req.URL.RequestURI()
+		}
 		if !validPseudoPath(path) {
 			orig := path
 			path = strings.TrimPrefix(path, req.URL.Scheme+"://"+host)
@@ -212,6 +226,7 @@ func EncodeHeaders(ctx context.Context, param EncodeHeadersParam, headerf func(n
 		if err := validateHeaders(req.Trailer); err != "" {
 			return res, fmt.Errorf("invalid HTTP trailer %s", err)
 		}
+		var err error
 		trailers, err = commaSeparatedTrailers(req.Trailer)
 		if err != nil {
 			return res, err
@@ -257,9 +272,10 @@ func EncodeHeaders(ctx context.Context, param EncodeHeadersParam, headerf func(n
 
 	trace := httptrace.ContextClientTrace(ctx)
 	traceWrote := trace != nil && trace.WroteHeaderField != nil
-	emitLower := func(name, value string) {
-		headerf(name, value)
-		if traceWrote {
+	var emitLower func(name, value string)
+	if traceWrote {
+		emitLower = func(name, value string) {
+			headerf(name, value)
 			trace.WroteHeaderField(name, []string{value})
 		}
 	}
@@ -269,6 +285,109 @@ func EncodeHeaders(ctx context.Context, param EncodeHeadersParam, headerf func(n
 	// target URI (the path-absolute production and optionally a '?' character
 	// followed by the query production, see Sections 3.3 and 3.4 of
 	// [RFC3986]).
+	if !traceWrote {
+		headerf(":authority", host)
+		headerf(":method", m)
+		if !isNormalConnect {
+			headerf(":path", path)
+			headerf(":scheme", req.URL.Scheme)
+		}
+		if protocol != "" {
+			headerf(":protocol", protocol)
+		}
+		if trailers != "" {
+			headerf("trailer", trailers)
+		}
+
+		didUA = false
+		if len(req.Header) > 0 {
+			for k, vv := range req.Header {
+				switch len(k) {
+				case 4:
+					if k == "Host" || asciiEqualFold(k, "host") {
+						continue
+					}
+				case 6:
+					if k == "Cookie" || asciiEqualFold(k, "cookie") {
+						for _, v := range vv {
+							for {
+								p := strings.IndexByte(v, ';')
+								if p < 0 {
+									break
+								}
+								headerf("cookie", v[:p])
+								p++
+								for p+1 <= len(v) && v[p] == ' ' {
+									p++
+								}
+								v = v[p:]
+							}
+							if len(v) > 0 {
+								headerf("cookie", v)
+							}
+						}
+						continue
+					}
+				case 7:
+					if k == "Upgrade" || asciiEqualFold(k, "upgrade") {
+						continue
+					}
+				case 9:
+					if k == ":protocol" {
+						continue
+					}
+				case 10:
+					if k == "User-Agent" || asciiEqualFold(k, "user-agent") {
+						didUA = true
+						if len(vv) < 1 || vv[0] == "" {
+							continue
+						}
+						headerf("user-agent", vv[0])
+						continue
+					} else if k == "Connection" || k == "Keep-Alive" ||
+						asciiEqualFold(k, "connection") || asciiEqualFold(k, "keep-alive") {
+						continue
+					}
+				case 14:
+					if k == "Content-Length" || asciiEqualFold(k, "content-length") {
+						continue
+					}
+				case 16:
+					if k == "Proxy-Connection" || asciiEqualFold(k, "proxy-connection") {
+						continue
+					}
+				case 17:
+					if k == "Transfer-Encoding" || asciiEqualFold(k, "transfer-encoding") {
+						continue
+					}
+				}
+				if len(vv) == 0 {
+					continue
+				}
+				name, ascii := LowerHeader(k)
+				if !ascii {
+					continue
+				}
+				for _, v := range vv {
+					headerf(name, v)
+				}
+			}
+		}
+		if sendCL {
+			headerf("content-length", contentLengthStr)
+		}
+		if param.AddGzipHeader {
+			headerf("accept-encoding", "gzip")
+		}
+		if !didUA {
+			headerf("user-agent", param.DefaultUserAgent)
+		}
+
+		res.HasBody = req.ActualContentLength != 0
+		res.HasTrailers = trailers != ""
+		return res, nil
+	}
+
 	emitLower(":authority", host)
 	emitLower(":method", m)
 	if !isNormalConnect {
