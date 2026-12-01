@@ -256,107 +256,63 @@ func smallStub(mp *m, size uintptr, typ *_type, needzero bool) unsafe.Pointer {
 	}
 	if isNoScan_ {
 		if needzero && span.needzero != 0 {
-			if goarch.PtrSize == 8 && elemsize <= 80 {
-				switch elemsize {
-				case 8:
-					(*[1]uint64)(x)[0] = 0
-				case 16:
-					(*[2]uint64)(x)[0] = 0
-					(*[2]uint64)(x)[1] = 0
-				case 24:
-					(*[3]uint64)(x)[0] = 0
-					(*[3]uint64)(x)[1] = 0
-					(*[3]uint64)(x)[2] = 0
-				case 32:
-					(*[4]uint64)(x)[0] = 0
-					(*[4]uint64)(x)[1] = 0
-					(*[4]uint64)(x)[2] = 0
-					(*[4]uint64)(x)[3] = 0
-				case 48:
-					(*[6]uint64)(x)[0] = 0
-					(*[6]uint64)(x)[1] = 0
-					(*[6]uint64)(x)[2] = 0
-					(*[6]uint64)(x)[3] = 0
-					(*[6]uint64)(x)[4] = 0
-					(*[6]uint64)(x)[5] = 0
-				case 64:
-					(*[8]uint64)(x)[0] = 0
-					(*[8]uint64)(x)[1] = 0
-					(*[8]uint64)(x)[2] = 0
-					(*[8]uint64)(x)[3] = 0
-					(*[8]uint64)(x)[4] = 0
-					(*[8]uint64)(x)[5] = 0
-					(*[8]uint64)(x)[6] = 0
-					(*[8]uint64)(x)[7] = 0
-				case 80:
-					(*[10]uint64)(x)[0] = 0
-					(*[10]uint64)(x)[1] = 0
-					(*[10]uint64)(x)[2] = 0
-					(*[10]uint64)(x)[3] = 0
-					(*[10]uint64)(x)[4] = 0
-					(*[10]uint64)(x)[5] = 0
-					(*[10]uint64)(x)[6] = 0
-					(*[10]uint64)(x)[7] = 0
-					(*[10]uint64)(x)[8] = 0
-					(*[10]uint64)(x)[9] = 0
-				default:
+			if isSlowPath_ {
+				memclrNoHeapPointers(x, elemsize)
+			}
+			if !isSlowPath_ {
+				if goarch.PtrSize == 8 && elemsize <= 80 {
+					switch elemsize {
+					case 8:
+						(*[1]uint64)(x)[0] = 0
+					case 16:
+						*(*[16]byte)(x) = [16]byte{}
+					case 24:
+						*(*[24]byte)(x) = [24]byte{}
+					case 32:
+						*(*[32]byte)(x) = [32]byte{}
+					case 48:
+						*(*[48]byte)(x) = [48]byte{}
+					case 64:
+						*(*[64]byte)(x) = [64]byte{}
+					case 80:
+						*(*[80]byte)(x) = [80]byte{}
+					default:
+						memclrNoHeapPointers(x, elemsize)
+					}
+				} else {
 					memclrNoHeapPointers(x, elemsize)
 				}
-			} else {
-				memclrNoHeapPointers(x, elemsize)
 			}
 		}
 	}
 	if !isNoScan_ {
 		if span.needzero != 0 {
-			if goarch.PtrSize == 8 && elemsize <= 80 {
-				switch elemsize {
-				case 8:
-					(*[1]uint64)(x)[0] = 0
-				case 16:
-					(*[2]uint64)(x)[0] = 0
-					(*[2]uint64)(x)[1] = 0
-				case 24:
-					(*[3]uint64)(x)[0] = 0
-					(*[3]uint64)(x)[1] = 0
-					(*[3]uint64)(x)[2] = 0
-				case 32:
-					(*[4]uint64)(x)[0] = 0
-					(*[4]uint64)(x)[1] = 0
-					(*[4]uint64)(x)[2] = 0
-					(*[4]uint64)(x)[3] = 0
-				case 48:
-					(*[6]uint64)(x)[0] = 0
-					(*[6]uint64)(x)[1] = 0
-					(*[6]uint64)(x)[2] = 0
-					(*[6]uint64)(x)[3] = 0
-					(*[6]uint64)(x)[4] = 0
-					(*[6]uint64)(x)[5] = 0
-				case 64:
-					(*[8]uint64)(x)[0] = 0
-					(*[8]uint64)(x)[1] = 0
-					(*[8]uint64)(x)[2] = 0
-					(*[8]uint64)(x)[3] = 0
-					(*[8]uint64)(x)[4] = 0
-					(*[8]uint64)(x)[5] = 0
-					(*[8]uint64)(x)[6] = 0
-					(*[8]uint64)(x)[7] = 0
-				case 80:
-					(*[10]uint64)(x)[0] = 0
-					(*[10]uint64)(x)[1] = 0
-					(*[10]uint64)(x)[2] = 0
-					(*[10]uint64)(x)[3] = 0
-					(*[10]uint64)(x)[4] = 0
-					(*[10]uint64)(x)[5] = 0
-					(*[10]uint64)(x)[6] = 0
-					(*[10]uint64)(x)[7] = 0
-					(*[10]uint64)(x)[8] = 0
-					(*[10]uint64)(x)[9] = 0
-				default:
+			if isSlowPath_ {
+				memclrNoHeapPointers(x, elemsize)
+			}
+			if !isSlowPath_ {
+				if goarch.PtrSize == 8 && elemsize <= 80 {
+					switch elemsize {
+					case 8:
+						(*[1]uint64)(x)[0] = 0
+					case 16:
+						*(*[16]byte)(x) = [16]byte{}
+					case 24:
+						*(*[24]byte)(x) = [24]byte{}
+					case 32:
+						*(*[32]byte)(x) = [32]byte{}
+					case 48:
+						*(*[48]byte)(x) = [48]byte{}
+					case 64:
+						*(*[64]byte)(x) = [64]byte{}
+					case 80:
+						*(*[80]byte)(x) = [80]byte{}
+					default:
+						memclrNoHeapPointers(x, elemsize)
+					}
+				} else {
 					memclrNoHeapPointers(x, elemsize)
 				}
-			} else {
-				memclrNoHeapPointers(x, elemsize)
 			}
 		}
 		if goarch.PtrSize == 8 && elemsize == 8 {

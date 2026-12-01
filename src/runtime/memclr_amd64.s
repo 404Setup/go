@@ -21,21 +21,10 @@ TEXT runtime·memclrNoHeapPointers<ABIInternal>(SB), NOSPLIT, $0-16
 	// MOVOU seems always faster than REP STOSQ when Enhanced REP STOSQ is not available.
 tail:
 	// BSR+branch table make almost all memmove/memclr benchmarks worse. Not worth doing.
-	TESTQ	BX, BX
-	JEQ	_0
-	CMPQ	BX, $2
-	JBE	_1or2
-	CMPQ	BX, $4
-	JBE	_3or4
-	CMPQ	BX, $8
-	JB	_5through7
-	JE	_8
 	CMPQ	BX, $16
-	JBE	_9through16
-	CMPQ	BX, $32
-	JBE	_17through32
+	JBE	_0through16
 	CMPQ	BX, $64
-	JBE	_33through64
+	JBE	_17through64
 	CMPQ	BX, $128
 	JBE	_65through128
 	CMPQ	BX, $256
@@ -156,15 +145,25 @@ loop_avx2_huge:
 	VZEROUPPER
 	RET
 
+_0through16:
+	TESTQ	BX, BX
+	JEQ	_0
+	CMPQ	BX, $8
+	JA	_9through16
+	JEQ	_8
+	CMPQ	BX, $4
+	JA	_5through7
+	CMPQ	BX, $2
+	JBE	_1or2
+_3or4:
+	MOVW	AX, (DI)
+	MOVW	AX, -2(DI)(BX*1)
+	RET
 _1or2:
 	MOVB	AX, (DI)
 	MOVB	AX, -1(DI)(BX*1)
 	RET
 _0:
-	RET
-_3or4:
-	MOVW	AX, (DI)
-	MOVW	AX, -2(DI)(BX*1)
 	RET
 _5through7:
 	MOVL	AX, (DI)
@@ -178,6 +177,9 @@ _9through16:
 	MOVQ	AX, (DI)
 	MOVQ	AX, -8(DI)(BX*1)
 	RET
+_17through64:
+	CMPQ	BX, $32
+	JA	_33through64
 _17through32:
 	MOVOU	X15, (DI)
 	MOVOU	X15, -16(DI)(BX*1)
