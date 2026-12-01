@@ -797,7 +797,7 @@ func (cc *ClientConn) roundTrip(req *ClientRequest, streamf func(*clientStream))
 	var inlineReqHeaderMu bool
 	if !synctest.IsInBubble() && cs.reqBodyContentLength == 0 && cs.reqCancel == nil &&
 		cc.reqHeaderMu != nil && !(req.Method == "CONNECT" && req.Header.Get(":protocol") != "") &&
-		ctx.Err() == nil {
+		len(req.Trailer) == 0 && ctx.Done() == nil {
 		select {
 		case cc.reqHeaderMu <- struct{}{}:
 			inlineReqHeaderMu = true
@@ -2570,8 +2570,8 @@ func (rl *clientConnReadLoop) endStream(cs *clientStream) {
 			stopCtxWatch()
 		}
 		if closeDone {
-			cs.done.close()
 			cc.maybeCallStateHook()
+			cs.done.close()
 		}
 	}
 }

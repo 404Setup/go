@@ -1634,3 +1634,53 @@ func TestCompressResponseWriterReadFrom(t *testing.T) {
 		t.Fatalf("stream-disabled: code=%d ce=%q", rec.Code, rec.Header().Get("Content-Encoding"))
 	}
 }
+
+type zeroBeforeEOFReader struct {
+	data  []byte
+	stage int
+}
+
+func (r *zeroBeforeEOFReader) Read(p []byte) (int, error) {
+	switch r.stage {
+	case 0:
+		r.stage = 1
+		n := copy(p, r.data)
+		return n, nil
+	case 1:
+		r.stage = 2
+		return 0, nil
+	default:
+		return 0, io.EOF
+	}
+}
+
+func (r *zeroBeforeEOFReader) Close() error { return nil }
+
+func TestDecompressLimitZeroReadProbe(t *testing.T) {
+	cfg := server.DefaultConfig()
+	cfg.Compression = server.CompressionConfig{
+		MaxDecompressedBytes: 5,
+		Decompressors: map[server.Encoding]server.Decompressor{
+			server.EncodingGzip: server.DecompressorFunc(func(src io.Reader) (io.ReadCloser, error) {
+				b, _ := io.ReadAll(src)
+				return &zeroBeforeEOFReader{data: b}, nil
+			}),
+		},
+	}
+	s := server.NewWithConfig(cfg)
+	s.POST("/echo", func(c *server.Context) error {
+		b, err := io.ReadAll(c.Request().Body)
+		if err != nil {
+			return err
+		}
+		return c.Text(http.StatusOK, string(b))
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/echo", strings.NewReader("hello"))
+	req.Header.Set("Content-Encoding", "gzip")
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != "hello" {
+		t.Fatalf("code=%d body=%q, want 200 hello", rec.Code, rec.Body.String())
+	}
+}

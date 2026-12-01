@@ -8,12 +8,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/url"
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -467,5 +469,218 @@ func TestIsCleanEscapedMuxPathParity(t *testing.T) {
 		if got := isCleanEscapedMuxPath(p); got != want {
 			t.Fatalf("isCleanEscapedMuxPath(%q) = %v, want %v (escaped=%q cleaned=%q)", p, got, want, escaped, cleaned)
 		}
+	}
+}
+
+func TestRoundTripDirectUnexpected101NotReused(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var conns atomic.Int32
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			n := conns.Add(1)
+			go func(c net.Conn, id int32) {
+				defer c.Close()
+				br := bufio.NewReader(c)
+				for {
+					line, err := br.ReadString('\n')
+					if err != nil {
+						return
+					}
+					if line == "\r\n" {
+						break
+					}
+				}
+				if id == 1 {
+					_, _ = io.WriteString(c, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+					<-done
+					return
+				}
+				_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+			}(c, n)
+		}
+	}()
+
+	tr := &Transport{}
+	defer tr.CloseIdleConnections()
+	c := &Client{Transport: tr, Timeout: 5 * time.Second}
+
+	resp1, err := c.Get("http://" + ln.Addr().String() + "/first")
+	if err != nil {
+		t.Fatalf("first Get: %v", err)
+	}
+	resp1.Body.Close()
+	if resp1.StatusCode != StatusSwitchingProtocols {
+		t.Fatalf("first status = %d, want 101", resp1.StatusCode)
+	}
+
+	resp2, err := c.Get("http://" + ln.Addr().String() + "/second")
+	if err != nil {
+		t.Fatalf("second Get: %v", err)
+	}
+	body, err := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if err != nil || string(body) != "ok" {
+		t.Fatalf("second Get body=%q err=%v", body, err)
+	}
+	if got := conns.Load(); got != 2 {
+		t.Fatalf("accepted %d connections, want 2 (101 response must not keep connection alive)", got)
+	}
+}
+
+func TestRoundTripDirectCancelAtEOFDoesNotPoisonIdleConn(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				br := bufio.NewReader(c)
+				for {
+					for {
+						line, err := br.ReadString('\n')
+						if err != nil {
+							return
+						}
+						if line == "\r\n" {
+							break
+						}
+					}
+					if _, err := io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"); err != nil {
+						return
+					}
+				}
+			}(c)
+		}
+	}()
+
+	tr := &Transport{}
+	defer tr.CloseIdleConnections()
+	c := &Client{Transport: tr}
+	urlStr := "http://" + ln.Addr().String() + "/item"
+
+	for i := range 200 {
+		ctx, cancel := context.WithCancel(context.Background())
+		req, err := NewRequestWithContext(ctx, MethodGet, urlStr, nil)
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		resp, err := c.Do(req)
+		if err != nil {
+			cancel()
+			t.Fatalf("iter %d Do: %v", i, err)
+		}
+		go cancel()
+		b, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err == nil && string(b) != "hello" {
+			t.Fatalf("iter %d body = %q, want hello", i, b)
+		}
+		// Immediately send a fresh request on the pool to ensure any late AfterFunc
+		// from iter i never cancels a newly leased request on a reused conn.
+		resp2, err := c.Get(urlStr)
+		if err != nil {
+			t.Fatalf("iter %d follow-up Get failed: %v", i, err)
+		}
+		b2, err := io.ReadAll(resp2.Body)
+		resp2.Body.Close()
+		if err != nil || string(b2) != "hello" {
+			t.Fatalf("iter %d follow-up body=%q err=%v", i, b2, err)
+		}
+	}
+}
+
+func TestRoundTripDirectEarlyCloseOversizedFixedBody(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var conns atomic.Int32
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			id := conns.Add(1)
+			go func(c net.Conn, id int32) {
+				defer c.Close()
+				br := bufio.NewReader(c)
+				for {
+					line, err := br.ReadString('\n')
+					if err != nil {
+						return
+					}
+					if line == "\r\n" {
+						break
+					}
+				}
+				if id == 1 {
+					const size = maxPostCloseReadBytes + 65536
+					_, _ = fmt.Fprintf(c, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n", size)
+					buf := bytes.Repeat([]byte("a"), 32*1024)
+					for rem := size; rem > 0; {
+						n := min(rem, len(buf))
+						if _, err := c.Write(buf[:n]); err != nil {
+							return
+						}
+						rem -= n
+					}
+					// Keep reading next request if client ever wrongly reused conn.
+					_, _ = br.ReadByte()
+					return
+				}
+				_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+			}(c, id)
+		}
+	}()
+
+	tr := &Transport{}
+	defer tr.CloseIdleConnections()
+	c := &Client{Transport: tr, Timeout: 5 * time.Second}
+	urlStr := "http://" + ln.Addr().String() + "/big"
+
+	resp1, err := c.Get(urlStr)
+	if err != nil {
+		t.Fatalf("first Get: %v", err)
+	}
+	var head [16]byte
+	if _, err := io.ReadFull(resp1.Body, head[:]); err != nil {
+		t.Fatalf("ReadFull: %v", err)
+	}
+	resp1.Body.Close()
+
+	resp2, err := c.Get(urlStr)
+	if err != nil {
+		t.Fatalf("second Get: %v", err)
+	}
+	b2, err := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if err != nil || string(b2) != "ok" {
+		t.Fatalf("second Get body=%q err=%v", b2, err)
+	}
+	if got := conns.Load(); got != 2 {
+		t.Fatalf("accepted %d connections, want 2 (oversized body early close must not reuse conn)", got)
 	}
 }

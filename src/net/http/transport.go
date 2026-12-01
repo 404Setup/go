@@ -1085,6 +1085,7 @@ func (pc *persistConn) roundTripDone(trace *httptrace.ClientTrace) error {
 		panic("pconn is not in flight")
 	}
 	pc.inFlight = false
+	pc.reqSeq++
 	pc.reused = true
 	pc.treq.Request = nil
 	pc.treq.extra = nil
@@ -1737,6 +1738,7 @@ type persistConn struct {
 	canceledErr          error        // set non-nil if conn is canceled
 	reserved             bool         // concurrency slot reserved
 	inFlight             bool         // request is in flight
+	reqSeq               uint64       // incremented when a request starts or finishes
 	goneClosed           bool         // whether gone has been closed
 	internalStateHook    func() error // called when connection state changes
 
@@ -1814,6 +1816,16 @@ func (pc *persistConn) canceled() error {
 func (pc *persistConn) cancelRequest(err error) {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
+	pc.canceledErr = err
+	pc.closeLocked(errRequestCanceled)
+}
+
+func (pc *persistConn) cancelRequestAtSeq(seq uint64, err error) {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	if !pc.inFlight || pc.reqSeq != seq {
+		return
+	}
 	pc.canceledErr = err
 	pc.closeLocked(errRequestCanceled)
 }
@@ -2586,6 +2598,8 @@ func (pc *persistConn) roundTrip(inReq *transportRequest) (resp *Response, err e
 	}
 	pc.reserved = false
 	pc.inFlight = true
+	pc.reqSeq++
+	reqSeq := pc.reqSeq
 	pc.numExpectedResponses++
 	pc.treq.Request = inReq.Request
 	pc.treq.extra = inReq.extra
@@ -2673,16 +2687,18 @@ func (pc *persistConn) roundTrip(inReq *transportRequest) (resp *Response, err e
 		continueCh == nil && (req.Body == nil || req.Body == NoBody) &&
 		req.Cancel == nil && !pc.isProxy && pc.t.ResponseHeaderTimeout == 0 &&
 		!pc.hasTestHook && !synctest.IsInBubble() && !pc.isClientConn &&
+		req.Method != "CONNECT" &&
 		(!pc.reused || req.Request.isReplayable()) &&
 		!isProtocolSwitchHeader(req.Header) {
 		trace := req.trace
 		var stopCancel func() bool
 		if ctxDoneChan != nil {
-			if err := req.ctx.Err(); err != nil {
-				return nil, pc.mapRoundTripError(req, startBytesWritten, context.Cause(req.ctx))
+			reqCtx := req.ctx
+			if err := reqCtx.Err(); err != nil {
+				return nil, pc.mapRoundTripError(req, startBytesWritten, context.Cause(reqCtx))
 			}
-			stopCancel = context.AfterFunc(req.ctx, func() {
-				pc.cancelRequest(context.Cause(req.ctx))
+			stopCancel = context.AfterFunc(reqCtx, func() {
+				pc.cancelRequestAtSeq(reqSeq, context.Cause(reqCtx))
 			})
 		}
 		pc.mu.Lock()
@@ -2757,8 +2773,8 @@ func (pc *persistConn) roundTrip(inReq *transportRequest) (resp *Response, err e
 		}
 		var resp *Response
 		var err error
+		pc.readLimit = pc.maxHeaderResponseSize()
 		for first := true; ; first = false {
-			pc.readLimit = pc.maxHeaderResponseSize()
 			if pc.br.Buffered() == 0 {
 				if _, perr := pc.br.Peek(1); perr != nil {
 					if stopCancel != nil && !stopCancel() {
@@ -2791,6 +2807,7 @@ func (pc *persistConn) roundTrip(inReq *transportRequest) (resp *Response, err e
 				if err = trace.Got1xxResponse(resp.StatusCode, textproto.MIMEHeader(resp.Header)); err != nil {
 					break
 				}
+				pc.readLimit = pc.maxHeaderResponseSize()
 			}
 		}
 		hitLimit := pc.readLimit <= 0
@@ -2819,7 +2836,19 @@ func (pc *persistConn) roundTrip(inReq *transportRequest) (resp *Response, err e
 				resp.Uncompressed = true
 			}
 		}
-		alive := !resp.Close && !req.wantsClose() && !pc.t.DisableKeepAlives && !pc.t.closeConnsOnIdle()
+		bodyWritable := resp.bodyIsWritable()
+		if bodyWritable {
+			if stopCancel != nil && !stopCancel() {
+				cerr := context.Cause(req.ctx)
+				pc.CloseWithError(cerr)
+				return nil, pc.mapRoundTripError(req, startBytesWritten, cerr)
+			}
+			gotResp = true
+			pc.CloseWithError(errCallerOwnsConn)
+			return resp, nil
+		}
+		alive := !resp.Close && !req.wantsClose() && !pc.t.DisableKeepAlives && !pc.t.closeConnsOnIdle() &&
+			resp.StatusCode > 199
 		if rawBody == NoBody {
 			if stopCancel != nil && !stopCancel() {
 				cerr := context.Cause(req.ctx)
@@ -2866,8 +2895,9 @@ func (pc *persistConn) roundTrip(inReq *transportRequest) (resp *Response, err e
 		}
 		var stopCancel func() bool
 		if ctxDoneChan != nil {
-			stopCancel = context.AfterFunc(req.ctx, func() {
-				pc.cancelRequest(context.Cause(req.ctx))
+			reqCtx := req.ctx
+			stopCancel = context.AfterFunc(reqCtx, func() {
+				pc.cancelRequestAtSeq(reqSeq, context.Cause(reqCtx))
 			})
 		}
 		werr := req.Request.write(pc.bw, pc.isProxy, req.extra, req.addedGzip, req.addedClose, nil)
@@ -2900,21 +2930,32 @@ func (pc *persistConn) roundTrip(inReq *transportRequest) (resp *Response, err e
 				timeout = min(timeout, postRequestWriteErrorWaitTime)
 			}
 			respHeaderTimer = time.NewTimer(timeout)
-			select {
-			case <-pcClosed:
+			for {
 				select {
+				case <-pcClosed:
+					select {
+					case re := <-pc.resc:
+						gotResp = true
+						return pc.handleResponse(req, startBytesWritten, re)
+					default:
+					}
+					return nil, pc.mapRoundTripError(req, startBytesWritten, pc.closed)
+				case <-respHeaderTimer.C:
+					pc.CloseWithError(fmt.Errorf("write error: %w", werr))
+					return nil, pc.mapRoundTripError(req, startBytesWritten, werr)
 				case re := <-pc.resc:
 					gotResp = true
 					return pc.handleResponse(req, startBytesWritten, re)
-				default:
+				case <-ctxDoneChan:
+					select {
+					case re := <-pc.resc:
+						gotResp = true
+						return pc.handleResponse(req, startBytesWritten, re)
+					default:
+					}
+					pc.cancelRequestAtSeq(reqSeq, context.Cause(req.ctx))
+					ctxDoneChan = nil
 				}
-				return nil, pc.mapRoundTripError(req, startBytesWritten, pc.closed)
-			case <-respHeaderTimer.C:
-				pc.CloseWithError(fmt.Errorf("write error: %w", werr))
-				return nil, pc.mapRoundTripError(req, startBytesWritten, werr)
-			case re := <-pc.resc:
-				gotResp = true
-				return pc.handleResponse(req, startBytesWritten, re)
 			}
 		}
 

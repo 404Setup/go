@@ -303,3 +303,30 @@ func BenchmarkReverseProxyStreaming(b *testing.B) {
 		rp.ServeHTTP(w, req)
 	}
 }
+
+type failWriteFlusher struct {
+	header   http.Header
+	flushCnt int
+	writeErr error
+}
+
+func (w *failWriteFlusher) Header() http.Header         { return w.header }
+func (w *failWriteFlusher) WriteHeader(int)             {}
+func (w *failWriteFlusher) Write(p []byte) (int, error) { return 0, w.writeErr }
+func (w *failWriteFlusher) Flush()                      { w.flushCnt++ }
+
+func TestCopyBufferFlushDoesNotFlushOnWriteError(t *testing.T) {
+	w := &failWriteFlusher{
+		header:   make(http.Header),
+		writeErr: io.ErrClosedPipe,
+	}
+	p := &ReverseProxy{}
+	_, err := p.copyBufferFlush(w, strings.NewReader("payload"), nil)
+	if err != io.ErrClosedPipe {
+		t.Fatalf("copyBufferFlush err = %v, want %v", err, io.ErrClosedPipe)
+	}
+	// Initial header flush is 1; failing Write must not trigger another Flush.
+	if w.flushCnt != 1 {
+		t.Fatalf("flushCnt = %d, want 1", w.flushCnt)
+	}
+}

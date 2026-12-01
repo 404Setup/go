@@ -1395,8 +1395,17 @@ func (b *body) Close() error {
 				pc := b.sigPC
 				trace := b.sigTrace
 				tryDrain := b.sigDirectAlive && (pc.isClientConn || !pc.t.closeConnsOnIdle())
-				if resp, ok := b.hdr.(*Response); ok && resp.ContentLength > maxPostCloseReadBytes {
-					tryDrain = false
+				if tryDrain {
+					if resp, ok := b.hdr.(*Response); ok && resp.ContentLength > maxPostCloseReadBytes {
+						tryDrain = false
+					} else {
+						b.mu.Lock()
+						unread := b.unreadDataSizeLocked()
+						b.mu.Unlock()
+						if unread > maxPostCloseReadBytes {
+							tryDrain = false
+						}
+					}
 				}
 				if tryDrain {
 					b.discardTrailer()

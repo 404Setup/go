@@ -946,10 +946,12 @@ func (p *ReverseProxy) copyBufferFlush(dst http.ResponseWriter, src io.Reader, b
 		}
 		if nr > 0 {
 			nw, werr := dst.Write(buf[:nr])
-			if flushErr != nil {
-				flushErr.FlushError()
-			} else if flusher != nil {
-				flusher.Flush()
+			if werr == nil {
+				if flushErr != nil {
+					flushErr.FlushError()
+				} else if flusher != nil {
+					flusher.Flush()
+				}
 			}
 			if nw > 0 {
 				written += int64(nw)

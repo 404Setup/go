@@ -401,3 +401,52 @@ func TestHTTP2ClientLazySignalsEndToEnd(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestHTTP2ServerResponseHeaderAfterServeHTTPRace(t *testing.T) {
+	observed := make(chan string, 1)
+	ts, client := newH2TestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Content-Length", "5")
+		h.Set("X-Custom", "v1")
+		_, _ = io.WriteString(w, "hello")
+		go func(hdr http.Header) {
+			observed <- hdr.Get("Content-Length") + ":" + hdr.Get("X-Custom")
+		}(h)
+	}))
+
+	resp, err := client.Get(ts.URL + "/hdr")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	b, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || string(b) != "hello" {
+		t.Fatalf("body=%q err=%v", b, err)
+	}
+	if got := <-observed; got != "5:v1" {
+		t.Fatalf("handler Header() observed %q after ServeHTTP returned, want 5:v1", got)
+	}
+}
+
+func TestHTTP2ClientCancelableContext(t *testing.T) {
+	unblock := make(chan struct{})
+	defer close(unblock)
+	ts, client := newH2TestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-unblock:
+		case <-r.Context().Done():
+		}
+	}))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/slow", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err == nil {
+		resp.Body.Close()
+		t.Fatal("expected deadline exceeded error")
+	}
+}

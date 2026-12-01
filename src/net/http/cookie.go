@@ -168,6 +168,9 @@ func parseSetCookie(line string, c *Cookie) error {
 		}
 
 		attr, val, hasEq := strings.Cut(part, "=")
+		if !ascii.IsPrint(attr) {
+			continue
+		}
 		if hasEq {
 			val, _, ok = parseCookieValue(val, false)
 			if !ok {
@@ -273,9 +276,7 @@ func parseSetCookie(line string, c *Cookie) error {
 				continue
 			}
 		}
-		if ascii.IsPrint(attr) {
-			c.Unparsed = append(c.Unparsed, part)
-		}
+		c.Unparsed = append(c.Unparsed, part)
 	}
 	return nil
 }

@@ -707,31 +707,37 @@ func (d *decompressReadCloser) Read(p []byte) (int, error) {
 	if d.limit > 0 && d.decompressed >= d.limit {
 		// Probe for one more byte to verify whether the stream actually ends at limit.
 		var probe [1]byte
-		n, err := d.reader.Read(probe[:])
-		exceeded := d.limitExceeded()
-		if exceeded || n > 0 {
-			d.failed = true
-			if d.ctx != nil {
-				d.ctx.markRequestTooLarge()
+		for emptyReads := 0; ; emptyReads++ {
+			n, err := d.reader.Read(probe[:])
+			exceeded := d.limitExceeded()
+			if exceeded || n > 0 {
+				d.failed = true
+				if d.ctx != nil {
+					d.ctx.markRequestTooLarge()
+				}
+				errLimit := d.limit
+				if exceeded && errLimit <= 0 {
+					errLimit = d.srcErrLimit
+				}
+				d.err = WrapError(http.StatusRequestEntityTooLarge, "request body too large", fmt.Errorf("%w: %w", ErrBodyTooLarge, &http.MaxBytesError{Limit: errLimit}))
+				return 0, d.err
 			}
-			errLimit := d.limit
-			if exceeded && errLimit <= 0 {
-				errLimit = d.srcErrLimit
+			if err == io.EOF {
+				d.eof = true
+				d.err = io.EOF
+				return 0, io.EOF
 			}
-			d.err = WrapError(http.StatusRequestEntityTooLarge, "request body too large", fmt.Errorf("%w: %w", ErrBodyTooLarge, &http.MaxBytesError{Limit: errLimit}))
-			return 0, d.err
+			if err != nil {
+				d.failed = true
+				d.err = d.classifyReadError(err)
+				return 0, d.err
+			}
+			if emptyReads >= 100 {
+				d.failed = true
+				d.err = d.classifyReadError(io.ErrNoProgress)
+				return 0, d.err
+			}
 		}
-		if err == io.EOF {
-			d.eof = true
-			d.err = io.EOF
-			return 0, io.EOF
-		}
-		if err != nil {
-			d.failed = true
-			d.err = d.classifyReadError(err)
-			return 0, d.err
-		}
-		return 0, nil
 	}
 
 	if d.limit > 0 && int64(len(p)) > d.limit-d.decompressed {

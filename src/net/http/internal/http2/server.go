@@ -3409,11 +3409,7 @@ func (rws *responseWriterState) writeHeader(code int) {
 	rws.wroteHeader = true
 	rws.status = code
 	if len(rws.handlerHeader) > 0 {
-		if rws.handlerDone && !rws.hasUndeclaredTrailers() {
-			rws.snapHeader = rws.handlerHeader
-		} else {
-			rws.snapHeader = cloneHeader(rws.handlerHeader)
-		}
+		rws.snapHeader = cloneHeader(rws.handlerHeader)
 	}
 }
 

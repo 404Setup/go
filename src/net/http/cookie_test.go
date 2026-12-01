@@ -1148,7 +1148,7 @@ func BenchmarkCookieParseAndFormat(b *testing.B) {
 }
 
 func TestParseSetCookieNonASCIIUnparsed(t *testing.T) {
-	c, err := ParseSetCookie("a=b; \x7f=1; \xff=2; Custom=ok")
+	c, err := ParseSetCookie("a=b; \x7f=1; \xff=2; \xff=\"bad\"; \x7f=\xff; Custom=ok")
 	if err != nil {
 		t.Fatalf("ParseSetCookie: %v", err)
 	}
