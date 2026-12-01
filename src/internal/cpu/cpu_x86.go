@@ -147,6 +147,7 @@ func doinit() {
 			X86.HasAVX512VNNI = false
 			X86.HasAVX512VPCLMULQDQ = false
 		}
+		X86HasAVX2 = X86.HasAVX2
 	}
 
 	maxID, _, _, _ := cpuid(0, 0)

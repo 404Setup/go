@@ -16,6 +16,10 @@ type CacheLinePad struct{ _ [CacheLinePadSize]byte }
 // so we use the constant per GOARCH CacheLinePadSize as an approximation.
 var CacheLineSize uintptr = CacheLinePadSize
 
+// X86HasAVX2 is a mirror of X86.HasAVX2 at offset 0 for fast direct loads
+// from compiler-generated vectorized code.
+var X86HasAVX2 bool
+
 // The booleans in X86 contain the correspondingly named cpuid feature bit.
 // HasAVX and HasAVX2 are only set if the OS does support XMM and YMM registers
 // in addition to the cpuid feature bit being set.
