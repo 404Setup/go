@@ -74,6 +74,24 @@ const (
 // we will go through some sort of turning process to decide
 // what value for each one produces the best performance.
 
+var defaultAdjValues = map[scoreAdjustTyp]int{
+	panicPathAdj:                          40,
+	initFuncAdj:                           20,
+	inLoopAdj:                             -5,
+	passConstToIfAdj:                      -20,
+	passConstToNestedIfAdj:                -15,
+	passConcreteToItfCallAdj:              -30,
+	passConcreteToNestedItfCallAdj:        -25,
+	passFuncToIndCallAdj:                  -25,
+	passFuncToNestedIndCallAdj:            -20,
+	passInlinableFuncToIndCallAdj:         -45,
+	passInlinableFuncToNestedIndCallAdj:   -40,
+	returnFeedsConstToIfAdj:               -15,
+	returnFeedsFuncToIndCallAdj:           -25,
+	returnFeedsInlinableFuncToIndCallAdj:  -40,
+	returnFeedsConcreteToInterfaceCallAdj: -25,
+}
+
 var adjValues = map[scoreAdjustTyp]int{
 	panicPathAdj:                          40,
 	initFuncAdj:                           20,
@@ -97,12 +115,16 @@ var adjValues = map[scoreAdjustTyp]int{
 // a series of "/"-separated clauses of the form adj1:value1. Example:
 // -d=inlscoreadj=inLoopAdj=0/passConstToIfAdj=-99
 func SetupScoreAdjustments() {
+	for adj, value := range defaultAdjValues {
+		if O3Enabled() {
+			adjValues[adj] = 2 * value
+		} else {
+			adjValues[adj] = value
+		}
+	}
 	if O3Enabled() {
 		// Spend more on specialization and devirtualization, while also
 		// increasing the penalty for code duplicated on cold paths.
-		for adj, value := range adjValues {
-			adjValues[adj] = 2 * value
-		}
 		adjValues[inLoopAdj] = -30
 	}
 	if base.Debug.InlScoreAdj == "" {

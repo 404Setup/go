@@ -552,12 +552,12 @@ func (b *batch) finish(fns []*ir.Func) {
 					if x.Op() == ir.OSLICELIT {
 						x := x.(*ir.CompLitExpr)
 						if 0 <= x.Len && x.Len <= capVal {
-							newLen = ir.NewBasicLit(mk.Pos(), types.Types[types.TINT], constant.MakeInt64(x.Len))
+							newLen = ir.NewBasicLit(mk.Pos(), mk.Len.Type(), constant.MakeInt64(x.Len))
 						}
 					} else if s.Op() == ir.OLEN && x.Op() == ir.OLITERAL && x.Val().Kind() == constant.String {
 						v := int64(len(constant.StringVal(x.Val())))
 						if v <= capVal {
-							newLen = ir.NewBasicLit(mk.Pos(), types.Types[types.TINT], constant.MakeInt64(v))
+							newLen = ir.NewBasicLit(mk.Pos(), mk.Len.Type(), constant.MakeInt64(v))
 						}
 					}
 				}
@@ -817,13 +817,13 @@ func (b *batch) rewriteWithLiterals(n ir.Node, fn *ir.Func) {
 					}
 					// Preserve any side effects of the original expression, then update the value.
 					assignTemp(n.Pos(), *r, n.PtrInit())
-					*r = ir.NewBasicLit(n.Pos(), types.Types[types.TINT], constant.MakeInt64(x.Len))
+					*r = ir.NewBasicLit(n.Pos(), (*r).Type(), constant.MakeInt64(x.Len))
 				} else if s.Op() == ir.OLEN && x.Op() == ir.OLITERAL && x.Val().Kind() == constant.String {
 					if !base.LiteralAllocHash.MatchPos(n.Pos(), nil) {
 						return
 					}
 					assignTemp(n.Pos(), *r, n.PtrInit())
-					*r = ir.NewBasicLit(n.Pos(), types.Types[types.TINT], constant.MakeInt64(int64(len(constant.StringVal(x.Val())))))
+					*r = ir.NewBasicLit(n.Pos(), (*r).Type(), constant.MakeInt64(int64(len(constant.StringVal(x.Val())))))
 				}
 			}
 		}
