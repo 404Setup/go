@@ -19,43 +19,44 @@ Compatible with upstream Go syntax and standard library APIs, with targeted comp
 
 ## Benchmarks
 
-Measured on `linux/amd64` (Intel Xeon, `-cpu=2`) against upstream Go / pre-optimization baselines.
+Measured on `linux/amd64` (Intel Xeon @ 2.30GHz, AVX2, `-cpu=2`) against upstream Go `1.27.4`.
 
 ### Compiler, Runtime & `reflect`
 
-| Area | Benchmark | Baseline | Illium | Delta |
+| Area | Benchmark | Go `1.27.4` | Illium | Delta |
 | :--- | :--- | ---: | ---: | :--- |
-| Compiler (`-o3`) | `LoopInterchange` (512x512) / `CostBasedInlining` | 1,974 µs / 163.8 ns | **295.2 µs / 25.57 ns** | **6.69× / 6.41×** |
-| Compiler (`-o2`/`-fmth`) | `LoopUnrollFull` / `math.Pow` | 6.31 / 43.17 ns | **1.59 / 17.04 ns** | **3.97× / 2.53×** |
-| Binary Size (`-o3`) | Service + Reflect + Crypto | 8.59 MB | **5.29 MB** | **-38.4%** |
-| Stack SBO | `make([]byte, 128)` / `[]byte(s)` (48 B) | 37.86 / 22.53 ns | **3.71 / 1.88 ns** | **1 → 0 allocs** |
-| Runtime / `reflect` | `GCSpanSetResetEmpty` / `reflect.Comparable` | 3,424 / 170.8 ns | **468.7 / 16.36 ns** | **7.31× / 10.44×** |
-| Build (`2 vCPU`) | Cold `go build std` / `go test fmt encoding/{json,hex}` | 66.73 / 20.83 s | **62.29 / 20.12 s** | **-6.7% / -3.4%** |
-| Build Cache Size | `GOCACHE` (`std` + `cmd/go` + tests) | 377.3 MB | **154.9 MB** | **-58.9%** |
-| Build Cache Files | `GOCACHE` total files (`-a` / `-d` / `idx`+`pack`) | 5,085 | **1,395** | **-72.6%** |
+| Compiler (`-o3`) | `LoopInterchange` (512×512) / `CostBasedInlining` | 247.5 µs / 10.04 ns | **158.3 µs / 5.54 ns** | **1.56× / 1.81×** |
+| Compiler (`-o3`/`-fmth`) | `LoopUnrollFull` (8-trip) / `math.Pow` | 6.42 / 96.85 ns | **2.73 / 53.06 ns** | **2.35× / 1.83×** |
+| Stack SBO | `make([]byte, 128)` / `[]byte(s)` (48 B) | 100.2 / 45.70 ns | **5.50 / 3.13 ns** | **1 → 0 allocs** |
+| Runtime / `reflect` | `GCSpanSetResetEmpty` / `reflect.Comparable` | — / 320.5 ns | **932.9 / 30.31 ns** | **7 → 0 allocs** |
+| Build (`2 vCPU`) | Cold `go build std` / `go test fmt encoding/{json,hex}` | **45.75 / 13.99 s** | 63.50 / 20.35 s | +38.8% / +45.5% |
+| Build Cache Size | `GOCACHE` (`std` + `cmd/go` + tests) | 260.0 MB | **148.2 MB** | **-43.0%** |
+| Build Cache Files | `GOCACHE` total files | 3,931 | **1,156** | **-70.6%** |
 
 ### Concurrency (`sync/v2`, `sync/atomic/v2`)
 
 | Benchmark | `v1` (`sync` / `atomic`) | `v2` (`sync/v2` / `atomic/v2`) | Delta | Allocs (`v1` → `v2`) |
 | :--- | ---: | ---: | :--- | :---: |
-| `MapLoadMostlyHits` / `MapMixed` | 12.14 / 52.23 ns | **7.11 / 38.81 ns** | **-41.4% / -25.7%** | 0/6 B → 0/**4 B** |
-| `PoolValue` (32 B struct) | 25.90 ns | **6.23 ns** | **4.16×** | 1 (32 B) → **0 (0 B)** |
-| `atomic.Value` `Load` / `Store` / `CAS Mismatch` (128 B) | 1.03 / 17.18 / 69.03 ns | **0.35 / 5.77 / 9.79 ns** | **2.94× / 2.98× / 7.05×** | 0/1/1 → **0 allocs** |
+| `MapLoadMostlyHits` / `MapMixed` | 19.72 / 43.64 ns | **14.03 / 32.80 ns** | **-28.9% / -24.8%** | 0/6 B → 0/**4 B** |
+| `PoolValue` (32 B struct) | 40.84 ns | **10.22 ns** | **4.00×** | 1 (32 B) → **0 (0 B)** |
+| `atomic.Value` `Load` / `Store` (`int`) | 1.56 / 30.17 ns | **0.40 / 7.18 ns** | **3.90× / 4.20×** | 0/8 B → **0/0 B** |
+| `atomic.Value` `CAS Mismatch` (128 B) | 84.99 ns | **17.81 ns** | **4.77×** | 1 (128 B) → **0 (0 B)** |
 
 ### Networking & HTTP (`net/http`, `net/textproto`, `net/http/server`, `net/http/httputil`)
 
-| Benchmark | Baseline | Illium | Delta | Allocs |
+| Benchmark | Go `1.27.4` | Illium | Delta | Allocs |
 | :--- | ---: | ---: | :--- | :---: |
-| `ClientServer/h1` (`1×` / `4×` / `64×`) | 23.50 / 12.50 / 25.30 µs | **21.60 / 10.43 / 23.77 µs** | **-8.1% / -16.6% / -6.0%** | 18/19/48 → **16/18/49** |
-| `ClientServer/https1` (`1×`) | 25.61 µs | **22.57 µs** | **-11.8%** | 18 → **16** |
-| `ClientServer/h2` (`1×` / `4×` / `64×`) | 44.22 / 27.48 / 25.23 µs | **39.75 / 23.25 / 23.93 µs** | **-10.1% / -15.4% / -5.1%** | 20/19/19 → **16/15/16** |
-| `ServerFakeConn` (`NoKeepAlive` / `KeepAlive`) | 15.72 / 3.60 µs | **14.57 / 3.44 µs** | **-7.3% / -4.4%** | **24 / 8** |
-| `ServeMux` (`SkipServe` / `Full` / `StaticPrefix`) | 28.10 / 56.97 / — µs | **19.45 / 46.10 / 0.11 µs** | **-30.8% / -19.1%** | **0 / 360 / 0** |
-| `NewRequestSimpleURL` / `EmptyBody/Nil` | 477.2 / — ns | **456.2 / 424.7 ns** | **-4.4%** | **2** |
-| `ReadResponseBodyCoalloc` | 1,370 ns | **1,353 ns** | **-1.2%** | 5 → **4** |
-| `textproto` (`CanonicalKey` / `ReadMIMEHeaderResp`) | 11.42 / — ns | **11.06 / 719.1 ns** | **-3.2%** | **0 / 3** |
-| `net/http/server` (`Param1Route` / `ParallelParamRoute`) | — | **76.64 / 38.65 ns** | — | **0** |
-| `httputil` (`ReverseProxyStreaming` / `CopyHeader`) | — | **1,777 / 458.5 ns** | — | **15 / 1** |
+| `ClientServer/h1` (`1×` / `4×` / `64×`) | 80.97 / 40.77 / 105.5 µs | **14.57 / 8.14 / 15.07 µs** | **-82.0% / -80.0% / -85.7%** | 65/64/105 → **10/10/21** |
+| `ClientServer/https1` (`1×` / `4×` / `64×`) | 91.82 / 179.5 / 1,753 µs | **18.90 / 29.52 / 36.85 µs** | **-79.4% / -83.6% / -97.9%** | 65/113/785 → **10/44/47** |
+| `ClientServer/h2` (`1×` / `4×` / `64×`) | 115.0 / 51.10 / 56.99 µs | **39.58 / 21.17 / 19.22 µs** | **-65.6% / -58.6% / -66.3%** | 65/64/70 → **13/12/12** |
+| `ServerFakeConn` (`NoKeepAlive` / `KeepAlive`) | 27.49 / 14.64 µs | **13.78 / 3.58 µs** | **-49.9% / -75.6%** | 47/22 → **15/6** |
+| `ServeMux` (`SkipServe` / `Full` / `StaticPrefix`) | 42.41 / 79.26 / 0.214 µs | **9.08 / 13.26 / 0.039 µs** | **-78.6% / -83.3% / -82.0%** | 0/360/0 → **0/0/0** |
+| `NewRequestSimpleURL` / `EmptyBody/Nil` | 690.9 / 539.8 ns | **417.8 / 371.2 ns** | **-39.5% / -31.2%** | 3 → **2** |
+| `ReadResponseBodyCoalloc` | 2,014 ns | **1,207 ns** | **-40.1%** | 10 → **4** |
+| `textproto` (`CanonicalKey` / `ReadMIMEHeaderResp`) | 90.28 / 1,348 ns | **10.84 / 640.3 ns** | **-88.0% / -52.5%** | 0/6 → **0/2** |
+| `textproto` (`ReadMIMEHeader` client / server) | 5,337 / 3,683 ns | **2,195 / 1,741 ns** | **-58.9% / -52.7%** | 16 → **4** |
+| `net/http/server` (`Param1Route` / `ParallelParamRoute` vs `ServeMux`) | 219.4 / 356.9 ns | **99.1 / 51.4 ns** | **-54.8% / -85.6%** | 1/2 → **0/0** |
+| `httputil` (`ReverseProxyStreaming` / `CopyHeader`) | 25,466 / 17,038 ns | **1,948 / 491.0 ns** | **-92.4% / -97.1%** | 25/14 → **15/1** |
 
 ### Encoding & Formatting
 
@@ -63,26 +64,25 @@ Measured on `linux/amd64` (Intel Xeon, `-cpu=2`) against upstream Go / pre-optim
 
 | Implementation | `SmallStruct` | `TwitterStatus` | `CitmCatalog` | `GolangSource` | `CanadaGeometry` | `SyntheaFhir` |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Illium** `json/v2` | 538 / 942 ns | 777 µs / 1.84 ms | 924 µs / 3.73 ms | **3.70 ms** / 7.81 ms | 925 / 997 µs | **6.70 ms** / 8.83 ms |
-| **Illium** `json` (`jsonv2`) | 512 / 675 ns | 929 µs / **1.75 ms** | 950 µs / **3.64 ms** | 4.13 / **7.29 ms** | **900 / 971 µs** | 7.22 / 11.24 ms |
-| **Illium** `json` (`nojsonv2`) | 433 / **599 ns** | 824 µs / 2.68 ms | 941 µs / 3.68 ms | 4.59 / 7.78 ms | 1.41 / 1.64 ms | 20.61 / **8.21 ms** |
-| Go `1.27.3` `json/v2` | 1.16 / 2.25 µs | 2.17 / 4.11 ms | 3.10 / 8.57 ms | 11.22 / 22.04 ms | 2.07 / 4.07 ms | 21.75 / 14.18 ms |
-| Go `1.27.3` `json` (`nojsonv2`) | 871 ns / 4.18 µs | 1.56 / 9.63 ms | 2.05 / 23.41 ms | 8.87 / 41.46 ms | 1.87 / 6.06 ms | 21.42 / 33.41 ms |
-| `goccy/go-json/v2` `v0.12.0` | **407** / 830 ns | 616 µs / 2.18 ms | 826 µs / 4.21 ms | 4.52 / 8.58 ms | 1.20 / 1.12 ms | 7.91 / 9.14 ms |
-| `bytedance/sonic` `v1.15.5` | 416 ns / 1.05 µs | **490 µs** / 2.21 ms | **799 µs** / 4.85 ms | 8.79 / 12.63 ms | 1.18 / 1.21 ms | 16.97 / 10.22 ms |
+| **Illium** `json/v2` | **558 / 657 ns** | **752 µs / 1.80 ms** | **868 µs / 3.58 ms** | **3.76 ms** / 7.12 ms | **888 / 951 µs** | **6.70 / 8.82 ms** |
+| **Illium** `json` (`jsonv2`) | **558 / 657 ns** | 955 µs / 1.91 ms | 968 µs / 3.65 ms | 3.98 / **7.03 ms** | 914 µs / 1.05 ms | 7.23 / 11.35 ms |
+| Go `1.27.4` `json/v2` | 1.47 / 2.62 µs | 2.11 / 4.09 ms | 2.93 / 8.74 ms | 12.56 / 23.42 ms | 2.01 / 3.96 ms | 21.97 / 13.73 ms |
+| Go `1.27.4` `json` (`jsonv2`) | 1.49 / 2.64 µs | 2.21 / 5.45 ms | 3.05 / 10.10 ms | 12.58 / 27.14 ms | 2.02 / 4.60 ms | 23.44 / 16.89 ms |
+
+- `CodeMarshal` / `CodeUnmarshal` (`GOEXPERIMENT=jsonv2`): Go `1.27.4` `6.48 / 14.16 ms` → **Illium** `2.45 / 4.43 ms` (`nojsonv2`: `2.32 / 4.03 ms`).
 
 #### `encoding/base64`, `encoding/hex`, `encoding/xml` & `fmt`
 
-| Package | Benchmark | Baseline | Illium | Speedup / Notes |
+| Package | Benchmark | Go `1.27.4` | Illium | Speedup / Notes |
 | :--- | :--- | ---: | ---: | :--- |
-| `encoding/base64` | `Encode` / `Decode` (32 KB) | 42.42 / 49.04 µs | **3.31 / 4.35 µs** | **12.83× / 11.27×** (9.9 / 10.0 GB/s, 0 allocs) |
-| `encoding/hex` | `Encode` / `Decode` (4 KB) | 5,413 / 3,014 ns | **271.8 / 272.4 ns** | **19.9× / 11.1×** (15.1 / 15.0 GB/s, 0 allocs) |
-| `encoding/hex` | `Encode` / `Decode` (16 KB) | 21,599 / 11,701 ns | **1,184 / 1,059 ns** | **18.2× / 11.0×** (13.8 / 15.5 GB/s, 0 allocs) |
-| `encoding/hex` | `EncodeToString` (8 KB) / `DecodeString` (4 KB) | 24,355 / 4,122 ns | **7,048 / 1,208 ns** | **3.46× / 3.41×** (1 alloc) |
-| `encoding/hex` | `Dump` (1 KB / 16 KB) | 21,879 / 387,694 ns | **2,462 / 30,950 ns** | **8.89× / 12.5×** (3 → **1 alloc**) |
-| `encoding/hex` | `Dumper` (4 KB) | 9,597 ns | **1,678 ns** | **5.72×** (2.44 GB/s, 1 alloc) |
-| `encoding/xml` | `Marshal` / `Unmarshal` / `EscapeTextPlain` | 7.80 / 21.11 / 12.31 µs | **1.02 / 3.81 / 0.24 µs** | **7.62× / 5.55× / 51.0×** |
-| `fmt` | `SprintfEmpty` / `SprintfInt` / `SprintfSliceInt` | 66.35 / 41.91 / 530.6 ns | **3.27 / 16.59 / 116.9 ns** | **20.3× / 2.53× / 4.54×** |
+| `encoding/base64` | `Encode` / `Decode` (32 KB) | 42.66 / 49.08 µs | **3.28 / 4.34 µs** | **13.0× / 11.3×** (10.0 / 10.1 GB/s, 0 allocs) |
+| `encoding/hex` | `Encode` / `Decode` (4 KB) | 6,453 / 2,839 ns | **270.5 / 270.5 ns** | **23.9× / 10.5×** (15.1 / 15.1 GB/s, 0 allocs) |
+| `encoding/hex` | `Encode` / `Decode` (16 KB) | 25,928 / 11,861 ns | **1,167 / 1,027 ns** | **22.2× / 11.5×** (14.0 / 16.0 GB/s, 0 allocs) |
+| `encoding/hex` | `EncodeToString` (8 KB) / `DecodeString` (4 KB) | 28,222 / 3,730 ns | **6,388 / 1,117 ns** | **4.42× / 3.34×** (2→1 / 1 alloc) |
+| `encoding/hex` | `Dump` (1 KB / 16 KB) | 21,270 / 328,255 ns | **2,233 / 30,875 ns** | **9.53× / 10.6×** (3 → **1 alloc**) |
+| `encoding/hex` | `Dumper` (4 KB) | 38,917 ns | **1,689 ns** | **23.0×** (2.42 GB/s, 1 alloc) |
+| `encoding/xml` | `Marshal` / `Unmarshal` / `EscapeTextPlain` | 9.27 / 21.55 / 12.29 µs | **1.02 / 4.09 / 0.245 µs** | **9.06× / 5.27× / 50.2×** |
+| `fmt` | `SprintfEmpty` / `SprintfInt` / `SprintfSliceInt` | 16.51 / 36.55 / 1,072 ns | **3.17 / 15.14 / 110.8 ns** | **5.21× / 2.41× / 9.68×** |
 
 ---
 
