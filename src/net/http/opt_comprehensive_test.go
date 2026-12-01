@@ -288,6 +288,7 @@ func TestComprehensiveHTTP1CancelAndUpgrade101(t *testing.T) {
 }
 
 func TestComprehensiveHTTP2MultiplexCancelAndTrailers(t *testing.T) {
+	http.CondSkipHTTP2(t)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /items/{id}", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
@@ -607,6 +608,7 @@ func BenchmarkComprehensiveHTTP1RealTCPJSONAPI(b *testing.B) {
 }
 
 func BenchmarkComprehensiveHTTP2MultiplexedJSONAPI(b *testing.B) {
+	http.CondSkipHTTP2(b)
 	mux := http.NewServeMux()
 	payload := []byte(`{"id":"42","name":"alice","role":"admin","active":true,"tags":["go","http","perf"],"balance":1024}`)
 	mux.HandleFunc("GET /api/v1/users/{id}", func(w http.ResponseWriter, r *http.Request) {

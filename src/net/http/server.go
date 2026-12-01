@@ -4784,7 +4784,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 
 	s.mu.Lock()
 	lnerr := s.closeListenersLocked()
-	if s.h2 != nil {
+	if !omitHTTP2Server && s.h2 != nil {
 		go s.h2.GracefulShutdown()
 	}
 	for _, f := range s.onShutdown {
