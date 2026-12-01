@@ -55,6 +55,9 @@ func (w *walkState) autoLabel(prefix string) *types.Sym {
 
 func Walk(fn *ir.Func) {
 	walkstate := &walkState{curfunc: fn}
+	if base.Flag.O2 && base.Flag.N == 0 && !base.Flag.CompilingRuntime {
+		walkstate.tailcallOptimize()
+	}
 	if base.Flag.O3 && base.Flag.N == 0 {
 		reorderLoops(fn)
 	}

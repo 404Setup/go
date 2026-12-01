@@ -447,6 +447,9 @@ var passes = [...]ssa.Pass{
 	{Name: "o2 loop unroll", Fn: o2LoopUnroll},
 	{Name: "o2 deadcode", Fn: o2Deadcode},
 	{Name: "o3 deadcode", Fn: o3Deadcode},
+	{Name: "o3 loop version", Fn: o3LoopVersion},
+	{Name: "o3 loop vec", Fn: o3LoopVec},
+	{Name: "o3 loop unroll", Fn: o3LoopUnroll},
 	{Name: "late fuse", Fn: fuseLate},
 	{Name: "check bce", Fn: checkbce},
 	{Name: "dse", Fn: dse},
@@ -535,7 +538,11 @@ var passOrder = [...]constraint{
 	{"o2 loop unroll", "o2 deadcode"},
 	{"o2 deadcode", "late fuse"},
 	{"o2 deadcode", "o3 deadcode"},
-	{"o3 deadcode", "late fuse"},
+	{"o3 deadcode", "o3 loop version"},
+	{"o3 loop version", "o3 loop vec"},
+	{"o3 loop vec", "o3 loop unroll"},
+	{"o3 loop unroll", "late fuse"},
+	{"o3 loop vec", "cpufeatures"},
 	// decompose builtin now also cleans up after expand calls
 	{"expand calls", "decompose builtin"},
 	// don't run optimization pass until we've decomposed builtin objects
