@@ -291,6 +291,17 @@ func simdIsNaN512() {
 	c.ToInt64x8().Store(sinkInt64s)
 }
 
+func simdIsNaNAnd512(x, y archsimd.Float64x8) archsimd.Mask64x8 {
+	// Unlike Or, And of IsNaN masks can't be one comparison.
+	// amd64:"VCMPPD [$]3, Z0, Z0" "VCMPPD [$]3, Z1, Z1" "KANDB"
+	return x.IsNaN().And(y.IsNaN())
+}
+
+func simdIsNaNAnd512S(x, y archsimd.Float32x16) archsimd.Mask32x16 {
+	// amd64:"VCMPPS [$]3, Z0, Z0" "VCMPPS [$]3, Z1, Z1" "KANDW"
+	return x.IsNaN().And(y.IsNaN())
+}
+
 func sftImmVPSRL() archsimd.Uint32x4 {
 	var x archsimd.Uint32x4
 	// amd64:`VPSRLD \$1, .*$`
@@ -500,7 +511,10 @@ func broadcast128MulToShift(x archsimd.Int32x4) archsimd.Int32x4 {
 
 func eqInt16x16(x, y archsimd.Int16x16) bool {
 	// amd64:`VPTEST` `SETEQ` -`CALL`
-	// amd64/v1,amd64/v2:`VXORPS Y` -`VPXOR` amd64/v3,amd64/v4:`VPXOR Y` -`VXORPS`
+	// amd64/v1:`VXORPS Y` -`VPXOR`
+	// amd64/v2:`VXORPS Y` -`VPXOR`
+	// amd64/v3:`VPXOR Y` -`VXORPS`
+	// amd64/v4:`VPXOR Y` -`VXORPS`
 	return x == y
 }
 
@@ -514,7 +528,10 @@ func eqInt16x16AVX2(x, y archsimd.Int16x16) bool {
 
 func eqMask32x8(a, b, c, d archsimd.Float32x8) bool {
 	// amd64:`VPTEST` `SETEQ` -`CALL`
-	// amd64/v1,amd64/v2:`VXORPS Y` -`VPXOR` amd64/v3,amd64/v4:`VPXOR Y` -`VXORPS`
+	// amd64/v1:`VXORPS Y` -`VPXOR`
+	// amd64/v2:`VXORPS Y` -`VPXOR`
+	// amd64/v3:`VPXOR Y` -`VXORPS`
+	// amd64/v4:`VPXOR Y` -`VXORPS`
 	return a.Less(b) == c.Equal(d)
 }
 

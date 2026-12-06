@@ -331,7 +331,7 @@ func (c *DiskCache) putIdxEntry(id ActionID, out OutputID, size int64) (unsuppor
 	return false, nil
 }
 
-func (c *DiskCache) trimIdxBucket(b byte, classify func(mt time.Time) (remove, inBase bool), stats *trimStats) {
+func (c *DiskCache) trimIdxBucket(b byte, remove func(mt time.Time) bool, stats *trimStats) {
 	idxFile := c.idxPath(b)
 	if _, err := os.Stat(idxFile); err != nil {
 		return
@@ -369,8 +369,8 @@ func (c *DiskCache) trimIdxBucket(b byte, classify func(mt time.Time) (remove, i
 			dirty = true
 			continue
 		}
-		remove, inBase := classify(time.Unix(0, usedNano))
-		if remove {
+		mt := time.Unix(0, usedNano)
+		if remove(mt) {
 			dirty = true
 			if stats != nil {
 				stats.removedFiles++
@@ -382,8 +382,8 @@ func (c *DiskCache) trimIdxBucket(b byte, classify func(mt time.Time) (remove, i
 		if stats != nil {
 			stats.keptFiles++
 			stats.keptBytes += idxRecSize
-			if inBase {
-				stats.baseBytes += idxRecSize
+			if !isYoungGen(mt) {
+				stats.tenuredBytes += idxRecSize
 			}
 		}
 	}
@@ -719,7 +719,7 @@ func (c *DiskCache) materializePacked(out OutputID, targetPath string) bool {
 	return true
 }
 
-func (c *DiskCache) trimPackBucket(b byte, classify func(mt time.Time) (remove, inBase bool), stats *trimStats) {
+func (c *DiskCache) trimPackBucket(b byte, remove func(mt time.Time) bool, stats *trimStats) {
 	packFile := c.packPath(b)
 	if _, err := os.Stat(packFile); err != nil {
 		return
@@ -766,8 +766,8 @@ func (c *DiskCache) trimPackBucket(b byte, classify func(mt time.Time) (remove, 
 		}
 		_ = hdrOut
 		entryBytes := int64(packHeaderSize) + int64(psize)
-		remove, inBase := classify(time.Unix(0, usedNano))
-		if remove {
+		mt := time.Unix(0, usedNano)
+		if remove(mt) {
 			dirty = true
 			if stats != nil {
 				stats.removedFiles++
@@ -778,8 +778,8 @@ func (c *DiskCache) trimPackBucket(b byte, classify func(mt time.Time) (remove, 
 			if stats != nil {
 				stats.keptFiles++
 				stats.keptBytes += entryBytes
-				if inBase {
-					stats.baseBytes += entryBytes
+				if !isYoungGen(mt) {
+					stats.tenuredBytes += entryBytes
 				}
 			}
 		}

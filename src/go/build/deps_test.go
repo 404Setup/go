@@ -647,17 +647,18 @@ var depsRules = `
 	hash/maphash, container/heap, go/constant, go/parser, internal/buildcfg, internal/goversion, internal/types/errors
 	< go/types;
 
+	encoding/binary, go/types
+	< go/types/exportdata;
+
 	FMT, flag, go/types, time
 	< go/analysis;
 
 	# x/tools
-	# These are the only allowed dependencies of gcexportdata. Any change here
-	# must be mirrored in x/tools/go/gcexportdata/deps_test.go.
+	# These are the only allowed dependencies of x/tools/internal/exportdata.
+	# Any change here must be mirrored in x/tools/deps_test.go.
 	FMT, STR, crypto/md5, encoding/binary, encoding/json, go/analysis, go/build, go/token, go/types
-	< golang.org/x/tools/go/types/objectpath,
-	  golang.org/x/tools/internal/pkgbits
-	< golang.org/x/tools/internal/gcimporter
-	< golang.org/x/tools/go/gcexportdata;
+	< golang.org/x/tools/go/types/objectpath
+	< golang.org/x/tools/internal/exportdata;
 
 	# The vendored golang.org/x/tools analysis framework (passes and
 	# unitchecker), for cmd/vet and cmd/fix (via internal/analysis/...).
@@ -666,7 +667,7 @@ var depsRules = `
 	# are x/tools' business; only their imports of other packages, and
 	# their importers, are policy.
 	FMT, archive/zip, crypto/sha256, encoding/gob, flag, go/format, log,
-	golang.org/x/tools/go/gcexportdata
+	golang.org/x/tools/internal/exportdata
 	< golang.org/x/tools/...
 	< internal/analysis/fipsdit, internal/analysis/suite/fix, internal/analysis/suite/vet, internal/analysis/unitchecker;
 
@@ -679,8 +680,8 @@ var depsRules = `
 	go/types !< internal/analysis/gotestchecker/protocol;
 
 	# go test's analysis driver
-	golang.org/x/tools/..., golang.org/x/tools/go/gcexportdata,
-	golang.org/x/tools/go/types/objectpath, runtime/debug,
+	golang.org/x/tools/..., golang.org/x/tools/go/types/objectpath,
+	go/types/exportdata, runtime/debug,
 	internal/analysis/gotestchecker/protocol
 	< internal/analysis/gotestchecker;
 
@@ -688,7 +689,7 @@ var depsRules = `
 	DEBUG, crypto/sha256, go/build, go/types, text/scanner
 	< internal/exportdata, internal/pkgbits;
 
-	golang.org/x/tools/go/gcexportdata, internal/exportdata, internal/pkgbits
+	go/types/exportdata, internal/exportdata, internal/pkgbits
 	< go/internal/gcimporter;
 
 	internal/exportdata, internal/pkgbits

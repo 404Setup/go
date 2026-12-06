@@ -4,11 +4,19 @@
 
 package contraire
 
-// config defines the set of probabilities that Contraire will use while
+// Config defines the set of probabilities that Contraire will use while
 // generating an AST.
-type config struct {
+type Config struct {
+	// Limits the maximum depth of type expressions. This is crucial for
+	// type expressions with a >1 branching factor to prevent infinite
+	// recursion (probabilistically).
+	TypeExprMaxDepth int
+
 	ConstDeclMaxCount int // [1, N]
 	TypeDeclMaxCount  int // [1, N]
+
+	// Binary outcomes, each <= 100.
+	PTypeIsAlias int
 
 	// Each group below must sum to 100.
 	PConstName int
@@ -17,14 +25,21 @@ type config struct {
 	PTypeName int
 	PTypeLtrl int
 
+	PTypeMap     int
 	PTypeBasic   int
+	PTypeArray   int
+	PTypeSlice   int
 	PTypePointer int
 }
 
 // cfg is a reasonable default config.
-var cfg = &config{
+var cfg = &Config{
+	TypeExprMaxDepth: 2,
+
 	ConstDeclMaxCount: 4,
 	TypeDeclMaxCount:  4,
+
+	PTypeIsAlias: 20,
 
 	PConstName: 50,
 	PConstLtrl: 50,
@@ -32,6 +47,9 @@ var cfg = &config{
 	PTypeName: 50,
 	PTypeLtrl: 50,
 
-	PTypeBasic:   50,
-	PTypePointer: 50,
+	PTypeMap:     20,
+	PTypeBasic:   20,
+	PTypeArray:   20,
+	PTypeSlice:   20,
+	PTypePointer: 20,
 }

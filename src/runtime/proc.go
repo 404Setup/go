@@ -944,7 +944,7 @@ func schedinit() {
 	// mcommoninit runs before parsedebugvars, so init profstacks again.
 	mProfStackInit(gp.m)
 	defaultGOMAXPROCSInit()
-	if memoryProfileEnabled() {
+	if procmemProfileEnabled() {
 		sysRSSInit()
 	}
 
@@ -1487,6 +1487,7 @@ const (
 	stwForTestReadMemStatsSlow                      // "ReadMemStatsSlow (test)"
 	stwForTestPageCachePagesLeaked                  // "PageCachePagesLeaked (test)"
 	stwForTestResetDebugLog                         // "ResetDebugLog (test)"
+	stwForTestQueueCleanupOnP                       // "QueueCleanupOnP (test)"
 )
 
 func (r stwReason) String() string {
@@ -1518,6 +1519,7 @@ var stwReasonStrings = [...]string{
 	stwForTestReadMemStatsSlow:     "ReadMemStatsSlow (test)",
 	stwForTestPageCachePagesLeaked: "PageCachePagesLeaked (test)",
 	stwForTestResetDebugLog:        "ResetDebugLog (test)",
+	stwForTestQueueCleanupOnP:      "QueueCleanupOnP (test)",
 }
 
 // worldStop provides context from the stop-the-world required by the
@@ -5359,9 +5361,6 @@ func syscall_runtime_AfterExec() {
 // Allocate a new g, with a stack big enough for stacksize bytes.
 func malg(stacksize int32) *g {
 	newg := new(g)
-	// Give newg its WebAssembly continuation table slot (GOWASM=stackswitch),
-	// which it keeps for its lifetime, including on free lists.
-	wasmContAlloc(newg)
 	if stacksize >= 0 {
 		stacksize = round2(stackSystem + stacksize)
 		systemstack(func() {
@@ -6117,6 +6116,14 @@ func (pp *p) destroy() {
 		pp.raceprocctx = 0
 	}
 	pp.gcAssistTime = 0
+	// Push the partially filled cleanup block, if any. We may be in
+	// the middle of the sweep, and flush only looks at allp, so nobody
+	// would pick the block up otherwise.
+	if b := pp.cleanups; b != nil {
+		gcCleanups.full.push(&b.lfnode)
+		gcCleanups.addWork(1)
+		pp.cleanups = nil
+	}
 	gcCleanups.queued += pp.cleanupsQueued
 	pp.cleanupsQueued = 0
 	sched.goroutinesCreated.Add(int64(pp.goroutinesCreated))

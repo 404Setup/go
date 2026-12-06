@@ -7,19 +7,20 @@ package contraire
 import "fmt"
 
 // newGenerator returns a new generator.
-func newGenerator(cfg *config) *generator {
+func newGenerator(cfg *Config) *generator {
 	return &generator{cfg: cfg}
 }
 
 // A generator generates Contraire ASTs.
 type generator struct {
-	cfg *config // immutable
+	cfg *Config // immutable
 	s   *state  // mutable
 }
 
 type state struct {
-	constDecls []*constDecl
-	typeDecls  []*typeDecl
+	constDecls    []*constDecl
+	typeDecls     []*typeDecl
+	typeExprDepth int
 }
 
 func (g *generator) genProg() *prog {
@@ -62,7 +63,10 @@ func (g *generator) declareConstRHSs() {
 func (g *generator) declareTypeLHSs() []*typeDecl {
 	decls := make([]*typeDecl, oneToN(g.cfg.TypeDeclMaxCount))
 	for i := range decls {
-		decls[i] = &typeDecl{name: fmt.Sprintf("T%d", i)}
+		decls[i] = &typeDecl{
+			name:  fmt.Sprintf("T%d", i),
+			alias: chooseBernoulli(g.cfg.PTypeIsAlias),
+		}
 	}
 	return decls
 }
@@ -91,10 +95,17 @@ func (g *generator) genConstLtrl() constExpr {
 }
 
 func (g *generator) genTypeExpr() typeExpr {
-	return chooseCDF(
+	// Limit the branching depth of type expressions.
+	if g.s.typeExprDepth >= g.cfg.TypeExprMaxDepth {
+		return g.genTypeBasic()
+	}
+	g.s.typeExprDepth++
+	res := chooseCDF(
 		alt[typeExpr]{g.cfg.PTypeName, g.genTypeDeclName},
 		alt[typeExpr]{g.cfg.PTypeLtrl, g.genTypeLtrl},
 	)
+	g.s.typeExprDepth--
+	return res
 }
 
 func (g *generator) genTypeDeclName() typeExpr {
@@ -103,15 +114,30 @@ func (g *generator) genTypeDeclName() typeExpr {
 
 func (g *generator) genTypeLtrl() typeExpr {
 	return chooseCDF(
+		alt[typeExpr]{g.cfg.PTypeMap, g.genTypeMap},
 		alt[typeExpr]{g.cfg.PTypeBasic, g.genTypeBasic},
+		alt[typeExpr]{g.cfg.PTypeArray, g.genTypeArray},
+		alt[typeExpr]{g.cfg.PTypeSlice, g.genTypeSlice},
 		alt[typeExpr]{g.cfg.PTypePointer, g.genTypePointer},
 	)
+}
+
+func (g *generator) genTypeMap() typeExpr {
+	return &typeMap{key: g.genTypeExpr(), elem: g.genTypeExpr()}
 }
 
 var typeBasicSingleton = &typeBasic{}
 
 func (g *generator) genTypeBasic() typeExpr {
 	return typeBasicSingleton
+}
+
+func (g *generator) genTypeArray() typeExpr {
+	return &typeArray{size: g.genConstExpr(), elem: g.genTypeExpr()}
+}
+
+func (g *generator) genTypeSlice() typeExpr {
+	return &typeSlice{elem: g.genTypeExpr()}
 }
 
 func (g *generator) genTypePointer() typeExpr {

@@ -138,7 +138,7 @@ func peelShift(v *ssa.Value) (exp *ssa.Value, shift int64) {
 	}
 
 	if v.Op == ssaop.OpLsh64x64 || v.Op == ssaop.OpLsh32x64 || v.Op == ssaop.OpLsh16x64 {
-		if imm, ok := getConst(v.Args[1]); ok {
+		if imm, ok := getConst(v.Args[1]); ok && 0 <= imm && imm < v.Type.Size()*8 {
 			return v.Args[0], imm
 		}
 	}
@@ -628,6 +628,7 @@ func combineStores(root *ssa.Value, ptrAlignments []int8) {
 		if val.Op != ssaop.OpConst64 {
 			return -1
 		}
+		// could be negative, callers will check
 		return val.AuxInt
 	}
 
@@ -860,8 +861,15 @@ func combineStores(root *ssa.Value, ptrAlignments []int8) {
 	// Check for writes in little-endian or big-endian order.
 	isLittleEndian := true
 	shift0 := shift(a[0].store, shiftBase)
+	if shift0 < 0 {
+		return
+	}
 	for i := 1; i < len(a); i++ {
-		if shift(a[i].store, shiftBase) != shift0+(a[i].offset-a[0].offset)*8 {
+		s := shift(a[i].store, shiftBase)
+		if s < 0 {
+			return
+		}
+		if s != shift0+(a[i].offset-a[0].offset)*8 {
 			isLittleEndian = false
 			break
 		}
@@ -870,7 +878,11 @@ func combineStores(root *ssa.Value, ptrAlignments []int8) {
 	shiftedSize := int64(0)
 	for i := 1; i < len(a); i++ {
 		shiftedSize += a[i].size
-		if shift(a[i].store, shiftBase) != shift0-shiftedSize*8 {
+		s := shift(a[i].store, shiftBase)
+		if s < 0 {
+			return
+		}
+		if s != shift0-shiftedSize*8 {
 			isBigEndian = false
 			break
 		}

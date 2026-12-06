@@ -534,8 +534,17 @@ func (opts *goTest) buildArgs(t *tester) (build, run, pkgs, testFlags []string, 
 	if opts.gcflags != "" {
 		build = append(build, "-gcflags=all="+opts.gcflags)
 	}
+	var ldflags []string
 	if opts.ldflags != "" {
-		build = append(build, "-ldflags="+opts.ldflags)
+		ldflags = append(ldflags, opts.ldflags)
+	}
+	if t.compileOnly || opts.compileOnly() {
+		// Omit debug information in compileOnly mode. We don't need it and it
+		// slows down the builds.
+		ldflags = append(ldflags, "-s", "-w")
+	}
+	if len(ldflags) > 0 {
+		build = append(build, "-ldflags="+strings.Join(ldflags, " "))
 	}
 	if t.asmflags != "" {
 		build = append(build, "-asmflags="+t.asmflags)
@@ -1034,7 +1043,7 @@ func (t *tester) registerTests() {
 		t.registerCgoTests(cgoHeading)
 	}
 
-	if goos == "wasip1" {
+	if !t.compileOnly && goos == "wasip1" {
 		t.registerTest("wasip1 host tests",
 			&goTest{
 				variant:   "host",
@@ -1068,11 +1077,20 @@ func (t *tester) registerTests() {
 
 	// These tests will be skipped as part of the initial go test std cmd invocation for
 	// js and wasip1 and need to be run on the host. Register them specially here.
-	if goos == "js" || goos == "wasip1" {
+	if !t.compileOnly && (goos == "js" || goos == "wasip1") {
 		t.registerTest("../test",
 			&goTest{
 				variant:   "host",
 				pkg:       "cmd/internal/testdir",
+				runOnHost: true,
+			},
+		)
+		// Run and validate linked modules using the builder's Wasm
+		// engine (node for js, wasmtime for wasip1) when in $PATH.
+		t.registerTest("cmd/internal/testwasm",
+			&goTest{
+				variant:   "host",
+				pkg:       "cmd/internal/testwasm",
 				runOnHost: true,
 			},
 		)
@@ -1224,6 +1242,9 @@ func (rtSkipFunc) isRegisterTestOpt() {}
 // heading and test.variant must be non-empty.
 func (t *tester) registerTest(heading string, test *goTest, opts ...registerTestOpt) {
 	var skipFunc func(*distTest) (string, bool)
+	if test.runOnHost && t.compileOnly {
+		panic("test registered with runOnHost in compileOnly mode")
+	}
 	for _, opt := range opts {
 		switch opt := opt.(type) {
 		case rtSkipFunc:
@@ -1561,6 +1582,12 @@ func (t *tester) runPending(nextTest *distTest) {
 		pendingSpan = startSpan("runPending")
 	}
 	maxbg := runtime.GOMAXPROCS(0)
+	if t.compileOnly {
+		// go build is decently well parallelized.
+		// Avoid running too many builds which each
+		// already run GOMAXPROCS actions concurrently.
+		maxbg = min(maxbg, max(2, maxbg/4))
+	}
 	capProcs := len(worklist) > 1 && t.hasParallelism() && !isEnvSet("GOMAXPROCS") && maxbg > maxTestGOMAXPROCS
 	for i, w := range worklist {
 		if capProcs && !slices.ContainsFunc(w.cmd.Env, func(kv string) bool { return strings.HasPrefix(kv, "GOMAXPROCS=") }) {
@@ -1857,8 +1884,10 @@ func raceDetectorSupported(goos, goarch string) bool {
 // internal/platform.FIPS140Supported, which can't be used here
 // because cmd/dist can not import internal packages during bootstrap.
 func fips140Supported(goos, goarch string) bool {
+		// Keep this in sync with internal/platform/supported.go:FIPS140Supported
+		// Keep this in sync with crypto/internal/fips140/fips140.go:supported
 	switch {
-	case goarch == "wasm",
+	case goarch == "wasm", goarch == "wasm32",
 		goos == "windows" && goarch == "386",
 		goos == "openbsd",
 		goos == "aix":
@@ -1910,7 +1939,7 @@ func buildModeSupported(compiler, buildmode, goos, goarch string) bool {
 			"freebsd/amd64",
 			"darwin/amd64", "darwin/arm64",
 			"windows/amd64", "windows/386", "windows/arm64",
-			"wasip1/wasm":
+			"wasip1/wasm", "wasip1/wasm32":
 			return true
 		}
 		return false

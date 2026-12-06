@@ -1614,6 +1614,10 @@ func (s *mspan) countAllocAndCheckZombies() uint16 {
 
 // Read the bytes starting at the aligned pointer p into a uintptr.
 // Read is little-endian.
+//
+// nosplit because it is called from nosplit functions (during writer barriers, mostly).
+//
+//go:nosplit
 func readUintptr(p *byte) uintptr {
 	x := *(*uintptr)(unsafe.Pointer(p))
 	if goarch.BigEndian {

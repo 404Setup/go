@@ -415,7 +415,6 @@ func (cc *ClientConn) SetStateHook(f func(*ClientConn)) {
 
 func (pc *persistConn) RoundTrip(req *Request) (*Response, error) {
 	ctx := req.Context()
-	trace := httptrace.ContextClientTrace(ctx)
 
 	// Convert Request.Cancel into context cancellation when set.
 	var cancel context.CancelCauseFunc
@@ -423,13 +422,18 @@ func (pc *persistConn) RoundTrip(req *Request) (*Response, error) {
 		ctx, cancel = context.WithCancelCause(ctx)
 		go awaitLegacyCancel(ctx, cancel, req)
 	}
+	resp, err := pc.roundTripWithCancel(ctx, cancel, req)
+	if err != nil && cancel != nil {
+		cancel(err)
+	}
+	return resp, err
+}
 
+func (pc *persistConn) roundTripWithCancel(ctx context.Context, cancel context.CancelCauseFunc, req *Request) (*Response, error) {
+	trace := httptrace.ContextClientTrace(ctx)
 	treq := transportRequest{Request: req, trace: trace, ctx: ctx, cancel: cancel}
 	resp, err := pc.roundTrip(&treq)
 	if err != nil {
-		if cancel != nil {
-			cancel(err)
-		}
 		return nil, err
 	}
 	resp.Request = req

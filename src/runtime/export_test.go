@@ -1923,6 +1923,32 @@ func BlockUntilEmptyCleanupQueue(timeout int64) bool {
 	return gcCleanups.blockUntilEmpty(timeout)
 }
 
+// QueueCleanupOnP queues f in the cleanup block of P id.
+func QueueCleanupOnP(id int, f func()) {
+	// Make sure there's a cleanup goroutine, like AddCleanup does.
+	if gcCleanups.needG() {
+		gcCleanups.createGs()
+	}
+	c := cleanupFn{
+		call: callCleanupNoArg,
+		fn:   *(**funcval)(unsafe.Pointer(&f)),
+	}
+
+	// With gcsema held the GC isn't marking, and with the world
+	// stopped no sweeper is running.
+	stw := stopTheWorldGC(stwForTestQueueCleanupOnP)
+	if id < 0 || id >= len(allp) {
+		throw("QueueCleanupOnP: invalid P id")
+	}
+	gcCleanups.enqueueOn(allp[id], c)
+	startTheWorldGC(stw)
+}
+
+func callCleanupNoArg(fn *funcval, _ unsafe.Pointer) {
+	f := *(*func())(unsafe.Pointer(&fn))
+	f()
+}
+
 func FrameStartLine(f *Frame) int {
 	return f.startLine
 }
@@ -2050,8 +2076,6 @@ func (t *TraceStackTable) Reset() {
 func TraceStack(gp *G, tab *TraceStackTable) {
 	traceStack(0, gp, (*traceStackTable)(tab))
 }
-
-var X86HasAVX = &x86HasAVX
 
 var DebugDecorateMappings = &debug.decoratemappings
 
@@ -2346,3 +2370,22 @@ func (p *PageAlloc) ChunkHugePagesEnabled() bool {
 }
 
 func SysRSS() (rss, shared uint64, hasShared bool) { return sysRSS() }
+
+// TracebackHexdump calls tracebackHexdump on the calling goroutine's stack.
+// The frame's SP is on that stack if where is 0, below the stack if where
+// is negative, and above it if where is positive.
+func TracebackHexdump(where int) {
+	gp := getg()
+	sp := sys.GetCallerSP()
+	// Run on the system stack, as the callers of tracebackHexdump do,
+	// so that gp's stack cannot move while it is being dumped.
+	systemstack(func() {
+		frame := stkframe{sp: sp}
+		if where < 0 {
+			frame.sp = gp.stack.lo - 1<<20
+		} else if where > 0 {
+			frame.sp = gp.stack.hi + 1<<20
+		}
+		tracebackHexdump(gp.stack, &frame, 0)
+	})
+}

@@ -609,7 +609,7 @@
 (MOVWUreg x:(SRLI  [c] y)) && c >= 32 => x
 (MOVBUreg x:(SRLIW [c] y)) && c >= 24 => x
 (MOVHUreg x:(SRLIW [c] y)) && c >= 16 => x
-(MOVWUreg x:(SRLIW [c] y)) => x
+(MOVWUreg x:(SRLIW [c] y)) && c > 0 => x
 
 // Avoid sign/zero extension for consts.
 (MOVBreg  (MOVDconst [c])) => (MOVDconst [int64(int8(c))])
@@ -710,7 +710,7 @@
 
 // Avoid unnecessary zero and sign extension when right shifting.
 (SRAI [x] (MOVWreg  y)) && x >= 0 && x <= 31 => (SRAIW [x] y)
-(SRLI [x] (MOVWUreg y)) && x >= 0 && x <= 31 => (SRLIW [x] y)
+(SRLI [x] (MOVWUreg y)) && x > 0 && x <= 31 => (SRLIW [x] y)
 
 // Replace right shifts that exceed size of signed type.
 (SRAI <t> [x] (MOVBreg y)) && x >=  8 => (SRAI  [63] (SLLI <typ.Int64> [56] y))
@@ -919,8 +919,8 @@
 (CZERO(EQ|NE)Z (MOVDconst [0]) _) => (MOVDconst [0])
 
 // Optimize conditional arithmetic operations
-(OR (CZEROEQZ <t> x cond) (CZERONEZ <t> ((ADD|SUB|OR|XOR|SUBW) x y) cond)) => ((ADD|SUB|OR|XOR|SUBW) x (CZERONEZ <t> y cond))
-(OR (CZEROEQZ <t> ((ADD|SUB|OR|XOR|SUBW) x y) cond) (CZERONEZ <t> x cond)) => ((ADD|SUB|OR|XOR|SUBW) x (CZEROEQZ <t> y cond))
+(OR (CZEROEQZ <t> x cond) (CZERONEZ <t> ((ADD|SUB|OR|XOR) x y) cond)) => ((ADD|SUB|OR|XOR) x (CZERONEZ <t> y cond))
+(OR (CZEROEQZ <t> ((ADD|SUB|OR|XOR) x y) cond) (CZERONEZ <t> x cond)) => ((ADD|SUB|OR|XOR) x (CZEROEQZ <t> y cond))
 (OR x:(CZEROEQZ z cond) (CZERONEZ y:(AND z _) cond)) => (OR y x)
 (OR (CZEROEQZ x:(AND z _) cond) y:(CZERONEZ z cond)) => (OR x y)
 (OR x:(CZEROEQZ z cond) (CZERONEZ y:(ANDI <t> [c] z) cond)) => (OR y x)

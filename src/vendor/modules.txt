@@ -1,4 +1,4 @@
-# golang.org/x/crypto v0.59.0
+# golang.org/x/crypto v0.59.1-0.20261123192653-4dc4fb521066
 ## explicit; go 1.26.0
 golang.org/x/crypto/chacha20
 golang.org/x/crypto/chacha20poly1305
@@ -7,6 +7,8 @@ golang.org/x/crypto/cryptobyte/asn1
 golang.org/x/crypto/hkdf
 golang.org/x/crypto/internal/alias
 golang.org/x/crypto/internal/poly1305
+# golang.org/x/mod v0.43.1-0.20261203225801-dd05bf97a6a5
+## explicit; go 1.26.0
 # golang.org/x/net v0.63.1-0.20261119175338-fd4c9ad54137
 ## explicit; go 1.26.0
 golang.org/x/net/dns/dnsmessage
@@ -18,16 +20,16 @@ golang.org/x/net/internal/quic/quicwire
 golang.org/x/net/lif
 golang.org/x/net/nettest
 golang.org/x/net/quic
-# golang.org/x/sys v0.50.0
+# golang.org/x/sys v0.50.1-0.20261120131340-d4690d67735d
 ## explicit; go 1.26.0
 golang.org/x/sys/cpu
-# golang.org/x/text v0.44.0
+# golang.org/x/text v0.44.1-0.20261117190556-9e7a977af666
 ## explicit; go 1.26.0
 golang.org/x/text/secure/bidirule
 golang.org/x/text/transform
 golang.org/x/text/unicode/bidi
 golang.org/x/text/unicode/norm
-# golang.org/x/tools v0.53.1-0.20261118210005-f23c95674a26
+# golang.org/x/tools v0.53.1-0.20261203184735-823cb7eae328
 ## explicit; go 1.26.0
 golang.org/x/tools/go/analysis
 golang.org/x/tools/go/analysis/internal/analysisflags
@@ -80,7 +82,6 @@ golang.org/x/tools/go/ast/astutil
 golang.org/x/tools/go/ast/edge
 golang.org/x/tools/go/ast/inspector
 golang.org/x/tools/go/cfg
-golang.org/x/tools/go/gcexportdata
 golang.org/x/tools/go/types/objectpath
 golang.org/x/tools/go/types/typeutil
 golang.org/x/tools/internal/analysis/analyzerutil
@@ -92,13 +93,12 @@ golang.org/x/tools/internal/astutil/free
 golang.org/x/tools/internal/cursorutil
 golang.org/x/tools/internal/diff
 golang.org/x/tools/internal/diff/lcs
+golang.org/x/tools/internal/exportdata
 golang.org/x/tools/internal/facts
 golang.org/x/tools/internal/fmtstr
-golang.org/x/tools/internal/gcimporter
 golang.org/x/tools/internal/moreiters
 golang.org/x/tools/internal/moremaps
 golang.org/x/tools/internal/packagepath
-golang.org/x/tools/internal/pkgbits
 golang.org/x/tools/internal/refactor
 golang.org/x/tools/internal/refactor/inline
 golang.org/x/tools/internal/stdlib

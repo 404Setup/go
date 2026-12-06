@@ -1068,7 +1068,7 @@ func initIntrinsics(cfg *intrinsicBuildConfig) {
 		// On Power10, 16-bit rotate is not available so use BRH instruction
 		addF("math/bits", "ReverseBytes16",
 			func(s *state, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
-				return s.newValue1(ssaop.OpBswap16, types.Types[types.TUINT], args[0])
+				return s.newValue1(ssaop.OpBswap16, types.Types[types.TUINT16], args[0])
 			},
 			sys.PPC64)
 	}
@@ -2570,7 +2570,7 @@ func opLen4Imm8(op ssaop.Op, t *types.Type, offset int) func(s *state, n *ir.Cal
 //go:noinline
 func simdBroadcast(op ssaop.Op) func(s *state, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
 	return func(s *state, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
-		return s.newValue2(op, n.Type(), args[0], s.mem())
+		return s.newValue1(op, n.Type(), args[0])
 	}
 }
 

@@ -515,6 +515,9 @@ type mspan struct {
 	largeType             *_type        // malloc header for large objects.
 }
 
+// nosplit because it's called from nosplit functions.
+//
+//go:nosplit
 func (s *mspan) base() uintptr {
 	return s.startAddr
 }
@@ -2370,7 +2373,7 @@ func clearFinalizerContext(ptr uintptr) {
 	clearCleanupContext(ptr, 0)
 }
 
-// clearFinalizerContext removes the specialCheckFinalizer for the given pointer and cleanup ID, if any.
+// clearCleanupContext removes the specialCheckFinalizer for the given pointer and cleanup ID, if any.
 func clearCleanupContext(ptr uintptr, cleanupID uint64) {
 	// The following block removes the Special record of type cleanup for the object c.ptr.
 	span := spanOfHeap(ptr)

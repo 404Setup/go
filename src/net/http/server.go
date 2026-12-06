@@ -2934,6 +2934,15 @@ func (c *conn) serve(ctx context.Context) {
 	ctx = &c.baseCtx
 	var inFlightResponse *response
 	defer func() {
+		if err := recover(); err != nil {
+			// This recover catches panics from places other than the server handler
+			// such as a ConnState hook. We don't promise this behavior, but it's
+			// long-standing so we preserve it.
+			const size = 64 << 10
+			buf := make([]byte, size)
+			buf = buf[:runtime.Stack(buf, false)]
+			c.server.logf("http: panic serving %v: %v\n%s", c.remoteAddr, err, buf)
+		}
 		if c.idleWatched {
 			c.server.unregisterIdleWatch(c)
 		}
