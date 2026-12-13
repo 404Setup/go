@@ -371,18 +371,15 @@ func (st *loadState) addSym(name string, ver int, r *oReader, li uint32, kind in
 	if int(i) != len(l.objSyms) { // overflow
 		panic("too many symbols")
 	}
-	addToGlobal := func() {
-		l.objSyms = append(l.objSyms, objSym{r.objidx, li})
-	}
 	if name == "" && kind != hashed64Def && kind != hashedDef {
-		addToGlobal()
+		l.objSyms = append(l.objSyms, objSym{r.objidx, li})
 		return i // unnamed aux symbol
 	}
 	if ver == r.version {
 		// Static symbol. Add its global index but don't
 		// add to name lookup table, as it cannot be
 		// referenced by name.
-		addToGlobal()
+		l.objSyms = append(l.objSyms, objSym{r.objidx, li})
 		return i
 	}
 	switch kind {
@@ -393,52 +390,37 @@ func (st *loadState) addSym(name string, ver int, r *oReader, li uint32, kind in
 		// We still add it to the lookup table, as it may still be
 		// referenced by name (e.g. through linkname).
 		l.symsByName[ver][name] = i
-		addToGlobal()
+		l.objSyms = append(l.objSyms, objSym{r.objidx, li})
 		return i
-	case hashed64Def, hashedDef:
+	case hashed64Def:
 		// Hashed (content-addressable) symbol. Check the hash
 		// but don't add to name lookup table, as they are not
 		// referenced by name. Also no need to do overwriting
 		// check, as same hash indicates same content.
-		var checkHash func() (symAndSize, bool)
-		var addToHashMap func(symAndSize)
-		var h64 uint64        // only used for hashed64Def
-		var h *goobj.HashType // only used for hashedDef
-		if kind == hashed64Def {
-			checkHash = func() (symAndSize, bool) {
-				h64 = r.Hash64(li - uint32(r.ndef))
-				s, existed := st.hashed64Syms[h64]
-				return s, existed
-			}
-			addToHashMap = func(ss symAndSize) { st.hashed64Syms[h64] = ss }
-		} else {
-			checkHash = func() (symAndSize, bool) {
-				h = r.Hash(li - uint32(r.ndef+r.nhashed64def))
-				s, existed := st.hashedSyms[*h]
-				return s, existed
-			}
-			addToHashMap = func(ss symAndSize) { st.hashedSyms[*h] = ss }
-		}
+		h64 := r.Hash64(li - uint32(r.ndef))
 		siz := osym.Siz()
-		if s, existed := checkHash(); existed {
-			// The content hash is built from symbol data and relocations. In the
-			// object file, the symbol data may not always contain trailing zeros,
-			// e.g. for [5]int{1,2,3} and [100]int{1,2,3}, the data is same
-			// (although the size is different).
-			// Also, for short symbols, the content hash is the identity function of
-			// the 8 bytes, and trailing zeros doesn't change the hash value, e.g.
-			// hash("A") == hash("A\0\0\0").
-			// So when two symbols have the same hash, we need to use the one with
-			// larger size.
+		if s, existed := st.hashed64Syms[h64]; existed {
 			if siz > s.size {
-				// New symbol has larger size, use the new one. Rewrite the index mapping.
 				l.objSyms[s.sym] = objSym{r.objidx, li}
-				addToHashMap(symAndSize{s.sym, siz})
+				st.hashed64Syms[h64] = symAndSize{s.sym, siz}
 			}
 			return s.sym
 		}
-		addToHashMap(symAndSize{i, siz})
-		addToGlobal()
+		st.hashed64Syms[h64] = symAndSize{i, siz}
+		l.objSyms = append(l.objSyms, objSym{r.objidx, li})
+		return i
+	case hashedDef:
+		h := r.Hash(li - uint32(r.ndef+r.nhashed64def))
+		siz := osym.Siz()
+		if s, existed := st.hashedSyms[*h]; existed {
+			if siz > s.size {
+				l.objSyms[s.sym] = objSym{r.objidx, li}
+				st.hashedSyms[*h] = symAndSize{s.sym, siz}
+			}
+			return s.sym
+		}
+		st.hashedSyms[*h] = symAndSize{i, siz}
+		l.objSyms = append(l.objSyms, objSym{r.objidx, li})
 		return i
 	}
 
@@ -447,7 +429,7 @@ func (st *loadState) addSym(name string, ver int, r *oReader, li uint32, kind in
 	oldi, existed := l.symsByName[ver][name]
 	if !existed {
 		l.symsByName[ver][name] = i
-		addToGlobal()
+		l.objSyms = append(l.objSyms, objSym{r.objidx, li})
 		return i
 	}
 	// symbol already exists

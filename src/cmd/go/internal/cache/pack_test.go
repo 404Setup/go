@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -53,7 +54,7 @@ func TestGetBytesMissingZeroByte(t *testing.T) {
 
 	// Remove the pack file holding the 0-byte payload; GetBytes must miss, not falsely hit.
 	out := sha256.Sum256(nil)
-	if err := os.Remove(c.packPath(out[0])); err != nil {
+	if err := os.Remove(c.packPath(shardOf(out[0]))); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := GetBytes(c, id); err == nil {
@@ -69,8 +70,9 @@ func TestPackRoutingAndMaterialization(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	c.maxPackLimit = 32 << 10
 
-	// 1. Small non-archive blob goes into pack; GetBytes/GetMmap read without materializing -d.
+	// 1. Small non-archive blob goes into pack; GetBytes/GetMmap/GetFileOrPack read without materializing -d.
 	idSmall := ActionID(dummyID(10))
 	small := bytes.Repeat([]byte("hello-pack-"), 100)
 	if err := PutBytes(c, idSmall, small); err != nil {
@@ -86,6 +88,9 @@ func TestPackRoutingAndMaterialization(t *testing.T) {
 	if _, err := os.Stat(c.fileName(eSmall.OutputID, "d")); !os.IsNotExist(err) {
 		t.Fatalf("unexpected -d file created for packed entry: %v", err)
 	}
+	if file, loc, hasPack, _, err := GetFileOrPack(c, idSmall); err != nil || !hasPack || file != "" || loc.RawSize != uint32(len(small)) {
+		t.Fatalf("GetFileOrPack = file:%q hasPack:%v loc:%+v err:%v", file, hasPack, loc, err)
+	}
 	if got, _, err := GetBytes(c, idSmall); err != nil || !bytes.Equal(got, small) {
 		t.Fatalf("GetBytes mismatch: err=%v len=%d", err, len(got))
 	}
@@ -93,7 +98,7 @@ func TestPackRoutingAndMaterialization(t *testing.T) {
 		t.Fatalf("GetMmap = err:%v opened:%v len:%d", err, opened, len(got))
 	}
 
-	// OutputFile lazily materializes -d and removes from pack.
+	// OutputFile lazily materializes -d and marks tombstone in pidx.
 	outPath := c.OutputFile(eSmall.OutputID)
 	if got, err := os.ReadFile(outPath); err != nil || !bytes.Equal(got, small) {
 		t.Fatalf("materialized file mismatch: err=%v", err)
@@ -102,9 +107,9 @@ func TestPackRoutingAndMaterialization(t *testing.T) {
 		t.Fatalf("expected materialized entry to be removed from pack, found=%v err=%v", found, err)
 	}
 
-	// 2. Small archive (starts with !<arch>\n) stays standalone -d.
+	// 2. Archives (starts with !<arch>\n) are also packed and compressed without creating standalone -d.
 	idAr := ActionID(dummyID(11))
-	arData := append([]byte("!<arch>\n"), bytes.Repeat([]byte{'x'}, 128)...)
+	arData := append([]byte("!<arch>\n"), bytes.Repeat([]byte("archive-payload-"), 256)...)
 	if err := PutBytes(c, idAr, arData); err != nil {
 		t.Fatal(err)
 	}
@@ -112,13 +117,16 @@ func TestPackRoutingAndMaterialization(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(c.fileName(eAr.OutputID, "d")); err != nil {
-		t.Fatalf("archive should be stored as standalone -d: %v", err)
+	if _, err := os.Stat(c.fileName(eAr.OutputID, "d")); !os.IsNotExist(err) {
+		t.Fatalf("archive should be packed instead of standalone -d: %v", err)
+	}
+	if got, _, err := GetBytes(c, idAr); err != nil || !bytes.Equal(got, arData) {
+		t.Fatalf("packed archive GetBytes mismatch: err=%v len=%d", err, len(got))
 	}
 
-	// 3. Blob > maxPackPayloadSize stays standalone -d.
+	// 3. Blob > maxPackSize stays standalone -d.
 	idBig := ActionID(dummyID(12))
-	bigData := bytes.Repeat([]byte("Z"), maxPackPayloadSize+1)
+	bigData := bytes.Repeat([]byte("Z"), c.maxPackSize()+1)
 	if err := PutBytes(c, idBig, bigData); err != nil {
 		t.Fatal(err)
 	}
@@ -130,7 +138,8 @@ func TestPackRoutingAndMaterialization(t *testing.T) {
 		t.Fatalf("large blob should be stored as standalone -d: %v", err)
 	}
 
-	// 4. Streaming *os.File (> 64KB) works in single pass.
+	// 4. Streaming *os.File (> 64KB) works in single pass (raise limit so it packs too).
+	c.maxPackLimit = 256 << 10
 	bigStreamPath := filepath.Join(t.TempDir(), "stream.bin")
 	streamData := bytes.Repeat([]byte("stream-data-block-"), 6000) // ~108 KB
 	if err := os.WriteFile(bigStreamPath, streamData, 0o644); err != nil {
@@ -147,6 +156,28 @@ func TestPackRoutingAndMaterialization(t *testing.T) {
 	}
 	if got, _, err := GetBytes(c, idStream); err != nil || !bytes.Equal(got, streamData) {
 		t.Fatalf("streamed Put/GetBytes mismatch: err=%v len=%d", err, len(got))
+	}
+
+	// 5. Rehash growth: insert 90 entries into shard 0 (beyond idxInitCap/2 = 32) and verify all resolve.
+	for i := 0; i < 90; i++ {
+		var rid ActionID
+		rid[0] = 1
+		rid[1] = byte(i + 20)
+		rid[2] = byte(i * 7)
+		payload := fmt.Appendf(nil, "rehash-entry-%03d-%s", i, bytes.Repeat([]byte("abc"), 30))
+		if err := PutBytes(c, rid, payload); err != nil {
+			t.Fatalf("PutBytes(%d): %v", i, err)
+		}
+	}
+	for i := 0; i < 90; i++ {
+		var rid ActionID
+		rid[0] = 1
+		rid[1] = byte(i + 20)
+		rid[2] = byte(i * 7)
+		want := fmt.Appendf(nil, "rehash-entry-%03d-%s", i, bytes.Repeat([]byte("abc"), 30))
+		if got, _, err := GetBytes(c, rid); err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("GetBytes after rehash (%d): err=%v len=%d", i, err, len(got))
+		}
 	}
 }
 
@@ -193,8 +224,8 @@ func TestIdxAndPackCorruptionRecovery(t *testing.T) {
 	}
 
 	// Append torn partial garbage to idx and pack; valid entry 1 must still read,
-	// and writing entry 2 must truncate the torn tail cleanly.
-	idxPath := c.idxPath(id1[0])
+	// and writing entry 2 must ignore/overwrite safely.
+	idxPath := c.idxPath(shardOf(id1[0]))
 	idxData, err := os.ReadFile(idxPath)
 	if err != nil {
 		t.Fatal(err)
@@ -203,15 +234,14 @@ func TestIdxAndPackCorruptionRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	packPath := c.packPath(e1.OutputID[0])
+	packPath := c.packPath(shardOf(e1.OutputID[0]))
 	packData, err := os.ReadFile(packPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Append a fake header claiming PayloadSize > maxPackPayloadSize (must be ignored safely).
 	var badHdr [packHeaderSize]byte
 	copy(badHdr[0:4], packMagic)
-	binary.LittleEndian.PutUint32(badHdr[36:40], maxPackPayloadSize+999)
+	binary.LittleEndian.PutUint32(badHdr[36:40], defaultMaxPackSize+999)
 	if err := os.WriteFile(packPath, append(packData, badHdr[:]...), 0o666); err != nil {
 		t.Fatal(err)
 	}
@@ -232,12 +262,17 @@ func TestIdxAndPackCorruptionRecovery(t *testing.T) {
 		t.Fatalf("GetBytes(id2) after recovery = %q, %v", got, err)
 	}
 
-	// Corrupt CRC in idx record for id1; Get must return miss.
+	// Corrupt CRC in idx record for id1; Get must return miss, while id2 still hits.
 	idxData, err = os.ReadFile(idxPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	idxData[idxHeaderSize+idxRecSize-1] ^= 0xff
+	pos := bytes.Index(idxData[idxHeaderSize:], id1[:])
+	if pos < 0 {
+		t.Fatal("could not locate id1 slot in idx")
+	}
+	slotStart := idxHeaderSize + (pos/idxRecSize)*idxRecSize
+	idxData[slotStart+idxRecSize-1] ^= 0xff
 	if err := os.WriteFile(idxPath, idxData, 0o666); err != nil {
 		t.Fatal(err)
 	}
@@ -304,3 +339,225 @@ func TestPackConcurrency(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestPutBytesAsyncAndBids(t *testing.T) {
+	skipIfLockUnsupported(t)
+
+	dir := t.TempDir()
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const n = 40
+	ids := make([]ActionID, n)
+	outs := make([]OutputID, n)
+	payloads := make([][]byte, n)
+	for i := range n {
+		ids[i][0] = byte(i * 17)
+		ids[i][1] = byte(i)
+		payloads[i] = bytes.Repeat([]byte(fmt.Sprintf("pkg%d-sym-", i)), 120+i*10)
+		out, sz, err := PutBytesAsync(c, ids[i], payloads[i], true, fmt.Sprintf("bid-%d/x/y", i))
+		if err != nil {
+			t.Fatalf("PutBytesAsync(%d): %v", i, err)
+		}
+		if sz != int64(len(payloads[i])) {
+			t.Fatalf("PutBytesAsync(%d) size = %d, want %d", i, sz, len(payloads[i]))
+		}
+		outs[i] = out
+	}
+
+	// Reading an async entry before Close must flush and return exact bytes.
+	got0, _, err := GetBytes(c, ids[0])
+	if err != nil || !bytes.Equal(got0, payloads[0]) {
+		t.Fatalf("GetBytes(ids[0]) before Close = err=%v len=%d/%d", err, len(got0), len(payloads[0]))
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen cache in a fresh DiskCache and verify all entries and bids persisted.
+	c2, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+
+	for i := range n {
+		got, _, err := GetBytes(c2, ids[i])
+		if err != nil || !bytes.Equal(got, payloads[i]) {
+			t.Fatalf("GetBytes(%d) after reopen failed: err=%v", i, err)
+		}
+		bid, ok := c2.GetBuildID(outs[i])
+		wantBid := fmt.Sprintf("bid-%d/x/y", i)
+		if !ok || bid != wantBid {
+			t.Fatalf("GetBuildID(%d) = (%q, %v), want (%q, true)", i, bid, ok, wantBid)
+		}
+	}
+}
+
+func TestPackShardExceedsPerEntryMaxPackSize(t *testing.T) {
+	skipIfLockUnsupported(t)
+
+	dir := t.TempDir()
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	// Set a small per-entry pack limit (16 KiB) and write 64 entries of 8 KiB each
+	// (~512 KiB uncompressed, >> 16 KiB per-entry limit). Every entry must stay
+	// packed in shard pack files rather than spilling loose -d files.
+	c.maxPackLimit = 16 << 10
+
+	const n = 64
+	ids := make([]ActionID, n)
+	payloads := make([][]byte, n)
+	for i := range n {
+		ids[i][0] = byte(i % 4)
+		ids[i][1] = byte(i)
+		var buf bytes.Buffer
+		for j := 0; buf.Len() < 8<<10; j++ {
+			fmt.Fprintf(&buf, "entry-%02d-item-%04d-%x\n", i, j, (i+1)*(j+17)*2654435761)
+		}
+		payloads[i] = buf.Bytes()[:8<<10]
+		if _, _, err := PutBytesAsync(c, ids[i], payloads[i], true, ""); err != nil {
+			t.Fatalf("PutBytesAsync(%d): %v", i, err)
+		}
+	}
+	if err := c.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify zero loose -d files exist in the cache directory.
+	var looseCount int
+	for shard := range numShards {
+		entries, err := os.ReadDir(filepath.Join(dir, fmt.Sprintf("%02x", shard)))
+		if err != nil {
+			continue
+		}
+		for _, de := range entries {
+			if strings.HasSuffix(de.Name(), "-d") {
+				looseCount++
+			}
+		}
+	}
+	if looseCount != 0 {
+		t.Fatalf("found %d loose -d files; expected 0 when entries are below per-entry maxPackSize", looseCount)
+	}
+
+	// Verify all entries hit via GetFileOrPack (packed) and GetBytes.
+	for i := range n {
+		_, _, hasPack, _, err := GetFileOrPack(c, ids[i])
+		if err != nil || !hasPack {
+			t.Fatalf("GetFileOrPack(%d) = hasPack=%v err=%v, want true, nil", i, hasPack, err)
+		}
+		got, _, err := GetBytes(c, ids[i])
+		if err != nil || !bytes.Equal(got, payloads[i]) {
+			t.Fatalf("GetBytes(%d) mismatch: err=%v len=%d/%d", i, err, len(got), len(payloads[i]))
+		}
+	}
+}
+
+func TestPackTrimCompactionPreservesLiveEntries(t *testing.T) {
+	skipIfLockUnsupported(t)
+
+	dir := t.TempDir()
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	baseTime := time.Unix(1700000000, 0)
+	now := baseTime
+	c.now = func() time.Time { return now }
+
+	const nOld = 16
+	const nNew = 16
+	oldIDs := make([]ActionID, nOld)
+	newIDs := make([]ActionID, nNew)
+	newPayloads := make([][]byte, nNew)
+
+	for i := range nOld {
+		oldIDs[i][0] = byte(i % 4)
+		oldIDs[i][1] = 1
+		oldIDs[i][2] = byte(i)
+		p := bytes.Repeat([]byte(fmt.Sprintf("old-payload-%02d-", i)), 200)
+		if err := PutBytes(c, oldIDs[i], p); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Advance clock past trimLimit so old entries expire, then write new entries.
+	now = baseTime.Add(trimLimit + 48*time.Hour)
+	for i := range nNew {
+		newIDs[i][0] = byte(i % 4)
+		newIDs[i][1] = 2
+		newIDs[i][2] = byte(i)
+		newPayloads[i] = bytes.Repeat([]byte(fmt.Sprintf("new-payload-%02d-", i)), 200)
+		if err := PutBytes(c, newIDs[i], newPayloads[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Ensure Trim runs immediately by removing trim.txt if present.
+	_ = os.Remove(filepath.Join(dir, "trim.txt"))
+	if err := c.Trim(); err != nil {
+		t.Fatalf("Trim: %v", err)
+	}
+
+	for i := range nOld {
+		if _, err := c.Get(oldIDs[i]); err == nil {
+			t.Fatalf("expired entry %d still present after Trim", i)
+		}
+	}
+	for i := range nNew {
+		got, _, err := GetBytes(c, newIDs[i])
+		if err != nil || !bytes.Equal(got, newPayloads[i]) {
+			t.Fatalf("live entry %d corrupted/lost after Trim: err=%v", i, err)
+		}
+	}
+}
+
+func TestBidsCorruptRecovery(t *testing.T) {
+	skipIfLockUnsupported(t)
+
+	dir := t.TempDir()
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := ActionID(dummyID(77))
+	out, _, err := PutBytesAsync(c, id, []byte("hello-bids-recovery"), true, "bid-77/a/b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt bids file with truncated/invalid data.
+	bidsPath := filepath.Join(dir, "bids")
+	if err := os.WriteFile(bidsPath, []byte("BIDS2\n\xff\xff\xff\xfftruncated"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+
+	c2, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open with corrupt bids failed: %v", err)
+	}
+	defer c2.Close()
+
+	// Cache entry itself must remain readable, and GetBuildID should cleanly miss.
+	if _, ok := c2.GetBuildID(out); ok {
+		t.Fatal("expected GetBuildID miss after bids corruption")
+	}
+	got, _, err := GetBytes(c2, id)
+	if err != nil || string(got) != "hello-bids-recovery" {
+		t.Fatalf("GetBytes after bids corruption = %q, %v", got, err)
+	}
+}
+
+

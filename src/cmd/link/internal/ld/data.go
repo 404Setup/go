@@ -3467,6 +3467,7 @@ func compressSyms(ctxt *Link, syms []loader.Sym) []byte {
 	}
 
 	var buf bytes.Buffer
+	buf.Grow(int(total/2) + 64)
 	if ctxt.IsELF {
 		switch ctxt.Arch.PtrSize {
 		case 8:
@@ -3493,13 +3494,16 @@ func compressSyms(ctxt *Link, syms []loader.Sym) []byte {
 
 	var relocbuf []byte // temporary buffer for applying relocations
 
-	// Using zlib.BestSpeed achieves very nearly the same
-	// compression levels of zlib.DefaultCompression, but takes
-	// substantially less time. This is important because DWARF
-	// compression can be a significant fraction of link time.
-	z, err := zlib.NewWriterLevel(&buf, zlib.BestSpeed)
-	if err != nil {
-		log.Fatalf("NewWriterLevel failed: %s", err)
+	var z *zlib.Writer
+	if v := compressSymsPool.Get(); v != nil {
+		z = v.(*zlib.Writer)
+		z.Reset(&buf)
+	} else {
+		var err error
+		z, err = zlib.NewWriterLevel(&buf, zlib.BestSpeed)
+		if err != nil {
+			log.Fatalf("NewWriterLevel failed: %s", err)
+		}
 	}
 	st := ctxt.makeRelocSymState()
 	for _, s := range syms {
@@ -3530,12 +3534,15 @@ func compressSyms(ctxt *Link, syms []loader.Sym) []byte {
 	if err := z.Close(); err != nil {
 		log.Fatalf("compression failed: %s", err)
 	}
+	compressSymsPool.Put(z)
 	if int64(buf.Len()) >= total {
 		// Compression didn't save any space.
 		return nil
 	}
 	return buf.Bytes()
 }
+
+var compressSymsPool sync.Pool
 
 // writeUleb128FixedLength writes out value v in LEB128 encoded
 // format, ensuring that the space written takes up length bytes. When

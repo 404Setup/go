@@ -15,9 +15,13 @@ import (
 
 // deadcode indicates whether rewrite should try to remove any values that become dead.
 func applyRewrite(f *ssa.Func, rb ssa.BlockRewriter, rv ssa.ValueRewriter, deadcode ssa.DeadValueChoice) {
+	_ = applyRewriteChanged(f, rb, rv, deadcode)
+}
+
+func applyRewriteChanged(f *ssa.Func, rb ssa.BlockRewriter, rv ssa.ValueRewriter, deadcode ssa.DeadValueChoice) bool {
 	// repeat rewrites until we find no more rewrites
 	pendingLines := f.CachedLineStarts // Holds statement boundaries that need to be moved to a new value/block
-	pendingLines.Clear()
+	pendingLinesCleared := false
 	debug := f.Pass.Debug
 	if debug > 1 {
 		fmt.Printf("%s: rewriting for %s\n", f.Pass.Name, f.Name)
@@ -29,6 +33,8 @@ func applyRewrite(f *ssa.Func, rb ssa.BlockRewriter, rv ssa.ValueRewriter, deadc
 	itersLimit := max(1000, f.NumBlocks(), f.NumValues())
 	var iters int
 	var states map[string]bool
+	anyChanged := false
+	sawInvalid := false
 	for {
 		if debug > 1 {
 			fmt.Printf("%s: iter %d\n", f.Pass.Name, iters)
@@ -47,10 +53,12 @@ func applyRewrite(f *ssa.Func, rb ssa.BlockRewriter, rv ssa.ValueRewriter, deadc
 				for c.Op == ssaop.OpCopy {
 					c = c.Args[0]
 					b.ReplaceControl(i, c)
+					anyChanged = true
 				}
 			}
 			if rb(b) {
 				change = true
+				anyChanged = true
 				if debug > 1 {
 					fmt.Printf("rewriting %s  ->  %s\n", b0.LongString(), b.LongString())
 				}
@@ -65,6 +73,9 @@ func applyRewrite(f *ssa.Func, rb ssa.BlockRewriter, rv ssa.ValueRewriter, deadc
 					*v0 = *v
 					v0.Args = append([]*ssa.Value{}, v.Args...) // make a new copy, not aliasing
 				}
+				if v.Op == ssaop.OpInvalid {
+					sawInvalid = true
+				}
 				if v.Uses == 0 && v.Removeable() {
 					if v.Op != ssaop.OpInvalid && deadcode == ssa.RemoveDeadValues {
 						// Reset any values that are now unused, so that we decrement
@@ -73,12 +84,16 @@ func applyRewrite(f *ssa.Func, rb ssa.BlockRewriter, rv ssa.ValueRewriter, deadc
 						// But it should help Uses==1 rules to fire.
 						v.Reset(ssaop.OpInvalid)
 						deadChange = true
+						anyChanged = true
 					}
 					// No point rewriting values which aren't used.
 					continue
 				}
 
-				vchange := ssa.PhiElimValue(v)
+				var vchange bool
+				if v.Op == ssaop.OpPhi {
+					vchange = ssa.PhiElimValue(v)
+				}
 				if vchange && debug > 1 {
 					fmt.Printf("rewriting %s  ->  %s\n", v0.LongString(), v.LongString())
 				}
@@ -111,6 +126,10 @@ func applyRewrite(f *ssa.Func, rb ssa.BlockRewriter, rv ssa.ValueRewriter, deadc
 							// TODO: it's possible (in FOR loops, in particular) for statement boundaries for the same
 							// line to appear in more than one block, but only one block is stored, so if both end
 							// up here, then one will be lost.
+							if !pendingLinesCleared {
+								pendingLines.Clear()
+								pendingLinesCleared = true
+							}
 							pendingLines.Set(a.Pos, int32(a.Block.ID))
 						}
 						a.Pos = a.Pos.WithNotStmt()
@@ -138,13 +157,19 @@ func applyRewrite(f *ssa.Func, rb ssa.BlockRewriter, rv ssa.ValueRewriter, deadc
 					}
 				}
 
-				change = change || vchange
+				if vchange {
+					change = true
+					anyChanged = true
+				}
 				if vchange && debug > 1 {
 					fmt.Printf("rewriting %s  ->  %s\n", v0.LongString(), v.LongString())
 				}
 			}
 		}
 		if !change && !deadChange {
+			if iters == 0 && !sawInvalid && !anyChanged {
+				return false
+			}
 			break
 		}
 		iters++
@@ -180,12 +205,16 @@ func applyRewrite(f *ssa.Func, rb ssa.BlockRewriter, rv ssa.ValueRewriter, deadc
 			vl := v.Pos
 			if v.Op == ssaop.OpInvalid {
 				if v.Pos.IsStmt() == src.PosIsStmt {
+					if !pendingLinesCleared {
+						pendingLines.Clear()
+						pendingLinesCleared = true
+					}
 					pendingLines.Set(vl, int32(b.ID))
 				}
 				f.FreeValue(v)
 				continue
 			}
-			if v.Pos.IsStmt() != src.PosNotStmt && !ssa.NotStmtBoundary(v.Op) {
+			if pendingLinesCleared && v.Pos.IsStmt() != src.PosNotStmt && !ssa.NotStmtBoundary(v.Op) {
 				if pl, ok := pendingLines.Get(vl); ok && pl == int32(b.ID) {
 					pendingLines.Remove(vl)
 					v.Pos = v.Pos.WithIsStmt()
@@ -196,12 +225,15 @@ func applyRewrite(f *ssa.Func, rb ssa.BlockRewriter, rv ssa.ValueRewriter, deadc
 			}
 			j++
 		}
-		if pl, ok := pendingLines.Get(b.Pos); ok && pl == int32(b.ID) {
-			b.Pos = b.Pos.WithIsStmt()
-			pendingLines.Remove(b.Pos)
+		if pendingLinesCleared {
+			if pl, ok := pendingLines.Get(b.Pos); ok && pl == int32(b.ID) {
+				b.Pos = b.Pos.WithIsStmt()
+				pendingLines.Remove(b.Pos)
+			}
 		}
 		b.TruncateValues(j)
 	}
+	return anyChanged || sawInvalid
 }
 
 // truncate64Fto32F converts a float64 value to a float32 preserving the bit pattern

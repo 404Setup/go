@@ -297,8 +297,16 @@ func (state *DebugState) InitializeCache(f *Func, numVars, numSlots int) {
 	}
 
 	// A relatively small slice, but used many times as the return from processValue.
-	state.changedVars = NewSparseSet(numVars)
-	state.changedSlots = NewSparseSet(numSlots)
+	if state.changedVars == nil || state.changedVars.cap() < numVars {
+		state.changedVars = NewSparseSet(max(numVars, 32))
+	} else {
+		state.changedVars.Clear()
+	}
+	if state.changedSlots == nil || state.changedSlots.cap() < numSlots {
+		state.changedSlots = NewSparseSet(max(numSlots, 32))
+	} else {
+		state.changedSlots.Clear()
+	}
 
 	// A pending entry per user variable, with space to track each of its pieces.
 	numPieces := 0

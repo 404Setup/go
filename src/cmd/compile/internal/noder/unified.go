@@ -22,6 +22,7 @@ import (
 	"cmd/compile/internal/typecheck"
 	"cmd/compile/internal/types"
 	"cmd/compile/internal/types2"
+	"cmd/internal/obj"
 	"cmd/internal/src"
 )
 
@@ -43,6 +44,25 @@ var localPkgReader *pkgReader
 // bundled into "simd".
 // This is the direct case described in import.go.
 var bridgePkgReader *pkgReader
+
+type exportedInst struct {
+	shapePkg  string
+	shapeName string
+	basePkg   string
+	baseName  string
+	notes     []string
+}
+
+type importedExactInst struct {
+	shapeSym *types.Sym
+	notes    []string
+}
+
+var (
+	importedShapeInsts map[*types.Sym]struct{}
+	importedExactInsts map[*types.Sym]importedExactInst
+	exactDedupNotes    map[*ir.Func][]string
+)
 
 // simdPkgReader is used to read export data for both "simd" and
 // "simd/internal/bridge" bundled into some other package.
@@ -337,8 +357,12 @@ func allowGenericsDedup() bool {
 	if base.Debug.GenericsDedup == 0 {
 		return false
 	}
-	// Skip when -linkshared (#58966) or a custom maxshapelen can break linking.
+	// Skip when -linkshared (#58966), shared/dynlink, instrumentation, or custom maxshapelen can break linking.
 	if base.Ctxt.Flag_linkshared ||
+		base.Ctxt.Flag_shared ||
+		base.Ctxt.Flag_dynlink ||
+		base.Flag.Race || base.Flag.MSan || base.Flag.ASan ||
+		base.Flag.Cfg.CoverageInfo != nil ||
 		base.Debug.MaxShapeLen != base.DefaultMaxShapeLen {
 		return false
 	}
@@ -352,9 +376,9 @@ func allowGenericsDedup() bool {
 }
 
 // findImportedInsts marks generic instantiations already compiled by an imported package
-// (from haveWrapperTypes and their transitive callees) as candidates for pruning.
+// (from haveWrapperTypes, importedCompiledInsts, and their transitive callees) as candidates for pruning.
 func findImportedInsts() {
-	if !allowGenericsDedup() || len(haveWrapperTypes) == 0 {
+	if !allowGenericsDedup() || (len(haveWrapperTypes) == 0 && len(importedShapeInsts) == 0 && len(importedExactInsts) == 0) {
 		return
 	}
 
@@ -362,7 +386,7 @@ func findImportedInsts() {
 	var work []*ir.Func
 
 	markFunc := func(fn *ir.Func) {
-		if pri, ok := bodyReader[fn]; ok && pri.dict.hasTypeParams() && !fn.CompiledByImport() {
+		if pri, ok := bodyReader[fn]; ok && pri.dict != nil && pri.dict.hasTypeParams() && !fn.CompiledByImport() {
 			fn.SetCompiledByImport(true)
 			work = append(work, fn)
 		}
@@ -403,6 +427,32 @@ func findImportedInsts() {
 	for _, t := range haveWrapperTypes {
 		markType(t)
 	}
+	if len(importedShapeInsts) > 0 || len(importedExactInsts) > 0 {
+		for fn, pri := range bodyReader {
+			if pri.dict == nil || !pri.dict.hasTypeParams() || !fn.Dupok() || fn.IsClosure() || fn.Wrapper() || fn.ABIWrapper() || fn.Sym() == nil {
+				continue
+			}
+			if pri.dict.baseSym != nil {
+				if inst, ok := importedExactInsts[pri.dict.baseSym]; ok && inst.shapeSym == fn.Sym() && len(inst.notes) == len(fn.Type().RecvParams()) {
+					if exactDedupNotes == nil {
+						exactDedupNotes = make(map[*ir.Func][]string)
+					}
+					exactDedupNotes[fn] = inst.notes
+					if !fn.CompiledByImport() {
+						fn.SetCompiledByImport(true)
+						work = append(work, fn)
+					}
+					continue
+				}
+			}
+			if _, ok := importedShapeInsts[fn.Sym()]; ok {
+				if !fn.CompiledByImport() {
+					fn.SetCompiledByImport(true)
+					work = append(work, fn)
+				}
+			}
+		}
+	}
 	for len(work) > 0 {
 		fn := work[len(work)-1]
 		work = work[:len(work)-1]
@@ -435,10 +485,11 @@ func referencedFunc(n ir.Node) *ir.Func {
 
 // DropUnusedImportedInsts removes generic instantiations that an imported package already
 // compiled and that nothing in this package still references after inlining and MakeWrappers.
-// Keeping referenced instantiations ensures callers are only analyzed against bodies compiled
-// in this package. Dropped ones still resolve at link time to an imported package's copy.
+// Exact concrete matches with exported escape notes are also dropped when directly referenced,
+// resolving at link time to the imported package's copy.
 func DropUnusedImportedInsts(target *ir.Package) {
 	if !slices.ContainsFunc(target.Funcs, (*ir.Func).CompiledByImport) {
+		exactDedupNotes = nil
 		return
 	}
 
@@ -447,7 +498,7 @@ func DropUnusedImportedInsts(target *ir.Package) {
 	for changed := true; changed; {
 		changed = false
 		for _, fn := range target.Funcs {
-			if scanned[fn] || fn.CompiledByImport() && !keep[fn.Outermost()] {
+			if scanned[fn] || (fn.CompiledByImport() && (!keep[fn.Outermost()] || exactDedupNotes[fn.Outermost()] != nil)) {
 				continue
 			}
 			scanned[fn] = true
@@ -456,8 +507,12 @@ func DropUnusedImportedInsts(target *ir.Package) {
 				if callee == nil || !callee.CompiledByImport() {
 					return
 				}
-				if callee = callee.Outermost(); !keep[callee] {
-					keep[callee] = true
+				outer := callee.Outermost()
+				if exactDedupNotes[outer] != nil {
+					return
+				}
+				if !keep[outer] {
+					keep[outer] = true
 					changed = true
 				}
 			})
@@ -466,8 +521,18 @@ func DropUnusedImportedInsts(target *ir.Package) {
 
 	// Keep fn.Inl for DWARF in case a retained caller inlined fn.
 	target.Funcs = slices.DeleteFunc(target.Funcs, func(fn *ir.Func) bool {
-		if !fn.CompiledByImport() || keep[fn.Outermost()] {
+		outer := fn.Outermost()
+		if !fn.CompiledByImport() || (keep[outer] && exactDedupNotes[outer] == nil) {
 			return false
+		}
+		if notes := exactDedupNotes[fn]; notes != nil && fn.Nname != nil {
+			for i, f := range fn.Type().RecvParams() {
+				f.Note = notes[i]
+			}
+			fn.Nname.Defn = nil
+			if lsym := fn.Linksym(); lsym != nil {
+				lsym.Set(obj.AttrDuplicateOK, true)
+			}
 		}
 		fn.Body = nil
 		fn.Dcl = nil
@@ -478,12 +543,13 @@ func DropUnusedImportedInsts(target *ir.Package) {
 	// Flush deferred symbol effects in target.Funcs order (not map order) for determinism.
 	var kept []*ir.Func
 	for _, fn := range target.Funcs {
-		if keep[fn] {
+		if keep[fn] && exactDedupNotes[fn] == nil {
 			fn.SetCompiledByImport(false)
 			kept = append(kept, fn)
 		}
 	}
 	inline.FlushDeferredSymEffects(kept)
+	exactDedupNotes = nil
 }
 
 // writePkgStub type checks the given parsed source files,
@@ -641,6 +707,45 @@ func readPackage(pr *pkgReader, importpkg *types.Pkg, localStub bool) {
 			}
 		}
 
+		allowDedup := allowGenericsDedup()
+		for i, n := 0, r.Len(); i < n; i++ {
+			shapePkg := r.String()
+			shapeName := r.String()
+			basePkg := r.String()
+			baseName := r.String()
+			noteCount := r.Len()
+			var notes []string
+			if allowDedup {
+				notes = make([]string, noteCount)
+			}
+			for j := 0; j < noteCount; j++ {
+				note := r.String()
+				if notes != nil {
+					notes[j] = note
+				}
+			}
+			if !allowDedup {
+				continue
+			}
+			shapeSym := types.NewPkg(shapePkg, "").Lookup(shapeName)
+			if importedShapeInsts == nil {
+				importedShapeInsts = make(map[*types.Sym]struct{})
+			}
+			importedShapeInsts[shapeSym] = struct{}{}
+			if baseName != "" {
+				baseSym := types.NewPkg(basePkg, "").Lookup(baseName)
+				if importedExactInsts == nil {
+					importedExactInsts = make(map[*types.Sym]importedExactInst)
+				}
+				if _, ok := importedExactInsts[baseSym]; !ok {
+					importedExactInsts[baseSym] = importedExactInst{
+						shapeSym: shapeSym,
+						notes:    notes,
+					}
+				}
+			}
+		}
+
 		r.Sync(pkgbits.SyncEOF)
 	}
 }
@@ -725,6 +830,9 @@ func writeUnifiedExport(out io.Writer) {
 		}
 	}
 
+	var insts []exportedInst
+	seenInsts := make(map[*types.Sym]bool)
+
 	if extraPkgReader != nil {
 		pr := extraPkgReader
 		// Copy all public declarations from "simd" and "simd/internal/bridge"
@@ -787,6 +895,31 @@ func writeUnifiedExport(out io.Writer) {
 				}
 			}
 
+			for i, n := 0, r.Len(); i < n; i++ {
+				shapePkg := r.String()
+				shapeName := r.String()
+				basePkg := r.String()
+				baseName := r.String()
+				noteCount := r.Len()
+				notes := make([]string, noteCount)
+				for j := 0; j < noteCount; j++ {
+					notes[j] = r.String()
+				}
+				if allowGenericsDedup() {
+					shapeSym := types.NewPkg(shapePkg, "").Lookup(shapeName)
+					if !seenInsts[shapeSym] {
+						seenInsts[shapeSym] = true
+						insts = append(insts, exportedInst{
+							shapePkg:  shapePkg,
+							shapeName: shapeName,
+							basePkg:   basePkg,
+							baseName:  baseName,
+							notes:     notes,
+						})
+					}
+				}
+			}
+
 			r.Sync(pkgbits.SyncEOF)
 		}
 	}
@@ -822,6 +955,52 @@ func writeUnifiedExport(out io.Writer) {
 	}
 
 	{
+		if allowGenericsDedup() {
+			for _, fn := range typecheck.Target.Funcs {
+				if !fn.Dupok() || fn.IsClosure() || fn.Wrapper() || fn.ABIWrapper() || fn.Sym() == nil {
+					continue
+				}
+				pri, ok := bodyReader[fn]
+				if !ok || pri.dict == nil || !pri.dict.hasTypeParams() {
+					continue
+				}
+				shapeSym := fn.Sym()
+				if seenInsts[shapeSym] {
+					continue
+				}
+				seenInsts[shapeSym] = true
+				var basePkg, baseName string
+				if pri.dict.baseSym != nil {
+					basePkg = pri.dict.baseSym.Pkg.Path
+					baseName = pri.dict.baseSym.Name
+				}
+				rps := fn.Type().RecvParams()
+				notes := make([]string, len(rps))
+				for i, f := range rps {
+					notes[i] = f.Note
+				}
+				insts = append(insts, exportedInst{
+					shapePkg:  shapeSym.Pkg.Path,
+					shapeName: shapeSym.Name,
+					basePkg:   basePkg,
+					baseName:  baseName,
+					notes:     notes,
+				})
+			}
+			slices.SortFunc(insts, func(a, b exportedInst) int {
+				if c := cmp.Compare(a.shapePkg, b.shapePkg); c != 0 {
+					return c
+				}
+				if c := cmp.Compare(a.shapeName, b.shapeName); c != 0 {
+					return c
+				}
+				if c := cmp.Compare(a.basePkg, b.basePkg); c != 0 {
+					return c
+				}
+				return cmp.Compare(a.baseName, b.baseName)
+			})
+		}
+
 		type symIdx struct {
 			sym *types.Sym
 			idx index
@@ -843,9 +1022,25 @@ func writeUnifiedExport(out io.Writer) {
 			w.Reloc(pkgbits.SectionBody, body.idx)
 		}
 
+		w.Len(len(insts))
+		for _, inst := range insts {
+			w.String(inst.shapePkg)
+			w.String(inst.shapeName)
+			w.String(inst.basePkg)
+			w.String(inst.baseName)
+			w.Len(len(inst.notes))
+			for _, note := range inst.notes {
+				w.String(note)
+			}
+		}
+
 		w.Sync(pkgbits.SyncEOF)
 		w.Flush()
 	}
+
+	importedShapeInsts = nil
+	importedExactInsts = nil
+	exactDedupNotes = nil
 
 	base.Ctxt.Fingerprint = l.pw.DumpTo(out)
 }

@@ -227,6 +227,9 @@ const inlineDynamicMakeBoost = 40
 // caller-context constant propagation, escape analysis, and stack
 // small-buffer optimization after inlining.
 func hasDynamicMakeSlice(fn *ir.Func) bool {
+	if fn.Inl != nil {
+		return fn.Inl.HasDynamicMakeSlice
+	}
 	if len(fn.Body) == 0 {
 		return false
 	}
@@ -243,6 +246,37 @@ func hasDynamicMakeSlice(fn *ir.Func) bool {
 	})
 }
 
+// inspectCandidate computes IsBigFunc and hasDynamicMakeSlice in a single AST walk.
+func inspectCandidate(fn *ir.Func) (isBig, hasDynMake bool) {
+	budget := inlineBigFunctionNodes
+	ir.Any(fn, func(n ir.Node) bool {
+		if (base.Flag.O2 || base.Flag.O3) && !hasDynMake && n.Op() == ir.OMAKESLICE {
+			mk := n.(*ir.MakeExpr)
+			if mk.Type().Elem().Size() != 0 &&
+				((mk.Len != nil && !ir.IsSmallIntConst(mk.Len)) ||
+					(mk.Cap != nil && !ir.IsSmallIntConst(mk.Cap))) {
+				hasDynMake = true
+			}
+		}
+		// See logic in hairyVisitor.doNode, explaining unified IR's
+		// handling of "a, b = f()" assignments.
+		if n, ok := n.(*ir.AssignListStmt); ok && n.Op() == ir.OAS2 && len(n.Rhs) > 0 {
+			if init := n.Rhs[0].Init(); len(init) == 1 {
+				if _, ok := init[0].(*ir.AssignListStmt); ok {
+					budget += 4*len(n.Lhs) + 1
+				}
+			}
+		}
+		budget--
+		if budget <= 0 {
+			isBig = true
+			return true
+		}
+		return false
+	})
+	return isBig, hasDynMake
+}
+
 // inlineBudget determines the max budget for function 'fn' prior to
 // analyzing the hairiness of the body of 'fn'. We pass in the pgo
 // profile if available (which can change the budget), also a
@@ -253,6 +287,10 @@ func hasDynamicMakeSlice(fn *ir.Func) bool {
 // Note that inlineCostOK has the final say on whether an inline will
 // happen; changes here merely make inlines possible.
 func inlineBudget(fn *ir.Func, profile *pgoir.Profile, relaxed bool, verbose bool) int32 {
+	return inlineBudgetWithDynMake(fn, profile, relaxed, verbose, hasDynamicMakeSlice(fn))
+}
+
+func inlineBudgetWithDynMake(fn *ir.Func, profile *pgoir.Profile, relaxed bool, verbose bool, hasDynMake bool) int32 {
 	// Update the budget for profile-guided inlining.
 	budget := inlineBaseBudget()
 
@@ -280,7 +318,7 @@ func inlineBudget(fn *ir.Func, profile *pgoir.Profile, relaxed bool, verbose boo
 			fmt.Printf("hot-node enabled increased budget=%v for func=%v\n", budget, ir.PkgFuncName(fn))
 		}
 	}
-	if hasDynamicMakeSlice(fn) {
+	if hasDynMake && (base.Flag.O2 || base.Flag.O3) {
 		budget += inlineDynamicMakeBoost
 	}
 	if relaxed {
@@ -338,8 +376,10 @@ func CanInline(fn *ir.Func, profile *pgoir.Profile) {
 	// Used a "relaxed" inline budget if the new inliner is enabled.
 	relaxed := inlheur.Enabled()
 
+	isBig, hasDynMake := inspectCandidate(fn)
+
 	// Compute the inline budget for this func.
-	budget := inlineBudget(fn, profile, relaxed, base.Debug.PGODebug > 0)
+	budget := inlineBudgetWithDynMake(fn, profile, relaxed, base.Debug.PGODebug > 0, hasDynMake)
 
 	// At this point in the game the function we're looking at may
 	// have "stale" autos, vars that still appear in the Dcl list, but
@@ -355,7 +395,7 @@ func CanInline(fn *ir.Func, profile *pgoir.Profile) {
 	visitor := hairyVisitor{
 		curFunc:       fn,
 		debug:         isDebugFn(fn),
-		isBigFunc:     IsBigFunc(fn),
+		isBigFunc:     isBig,
 		budget:        budget,
 		maxBudget:     budget,
 		extraCallCost: cc,
@@ -379,10 +419,11 @@ func CanInline(fn *ir.Func, profile *pgoir.Profile) {
 		cost = 1
 	}
 	n.Func.Inl = &ir.Inline{
-		Cost:            cost,
-		Dcl:             pruneUnusedAutos(n.Func.Dcl, &visitor),
-		HaveDcl:         true,
-		CanDelayResults: canDelayResults(fn),
+		Cost:                cost,
+		Dcl:                 pruneUnusedAutos(n.Func.Dcl, &visitor),
+		HaveDcl:             true,
+		CanDelayResults:     canDelayResults(fn),
+		HasDynamicMakeSlice: hasDynMake,
 	}
 	if base.Flag.LowerM != 0 || logopt.Enabled() {
 		noteInlinableFunc(n, fn, cost)
@@ -481,6 +522,13 @@ func canDelayResults(fn *ir.Func) bool {
 	// (2) it's not an empty return statement (#44355); and
 	// (3) the result parameters aren't named.
 
+	// temporaries for return values.
+	for _, param := range fn.Type().Results() {
+		if sym := param.Sym; sym != nil && !sym.IsBlank() {
+			return false // found a named result parameter (case 3)
+		}
+	}
+
 	nreturns := 0
 	ir.VisitList(fn.Body, func(n ir.Node) {
 		if n, ok := n.(*ir.ReturnStmt); ok {
@@ -493,13 +541,6 @@ func canDelayResults(fn *ir.Func) bool {
 
 	if nreturns != 1 {
 		return false // not exactly one return statement (case 1)
-	}
-
-	// temporaries for return values.
-	for _, param := range fn.Type().Results() {
-		if sym := param.Sym; sym != nil && !sym.IsBlank() {
-			return false // found a named result parameter (case 3)
-		}
 	}
 
 	return true
@@ -1052,7 +1093,7 @@ func inlineCostOK(n *ir.CallExpr, caller, callee *ir.Func, bigCaller, closureCal
 		// representation dispatch folds away after instantiation.
 		maxCost = max(maxCost, 4*inlineMaxBudget)
 	}
-	if !bigCaller && hasDynamicMakeSlice(callee) {
+	if !bigCaller && (base.Flag.O2 || base.Flag.O3) && hasDynamicMakeSlice(callee) {
 		maxCost = max(maxCost, inlineBaseBudget()+inlineDynamicMakeBoost)
 	}
 
@@ -1152,14 +1193,17 @@ func canInlineCallExpr(callerfn *ir.Func, n *ir.CallExpr, callee *ir.Func, bigCa
 		return false, 0, false
 	}
 
-	callees, calleeInner := parsePos(n.Pos(), make([]src.Pos, 0, 10))
+	parent := base.Ctxt.PosTable.Pos(n.Pos()).Base().InliningIndex()
+	if parent >= 0 {
+		callees, calleeInner := parsePos(n.Pos(), make([]src.Pos, 0, 10))
 
-	for _, p := range callees {
-		if p.Line() == calleeInner.Line() && p.Col() == calleeInner.Col() && p.AbsFilename() == calleeInner.AbsFilename() {
-			if log && logopt.Enabled() {
-				logopt.LogOpt(n.Pos(), "cannotInlineCall", "inline", fmt.Sprintf("recursive call to %s", ir.FuncName(callerfn)))
+		for _, p := range callees {
+			if p.Line() == calleeInner.Line() && p.Col() == calleeInner.Col() && p.AbsFilename() == calleeInner.AbsFilename() {
+				if log && logopt.Enabled() {
+					logopt.LogOpt(n.Pos(), "cannotInlineCall", "inline", fmt.Sprintf("recursive call to %s", ir.FuncName(callerfn)))
+				}
+				return false, 0, false
 			}
-			return false, 0, false
 		}
 	}
 
@@ -1201,7 +1245,6 @@ func canInlineCallExpr(callerfn *ir.Func, n *ir.CallExpr, callee *ir.Func, bigCa
 	// many functions. Most likely, the inlining will stop before we
 	// even hit the beginning of the cycle again, but this catches the
 	// unusual case.
-	parent := base.Ctxt.PosTable.Pos(n.Pos()).Base().InliningIndex()
 	sym := callee.Linksym()
 	for inlIndex := parent; inlIndex >= 0; inlIndex = base.Ctxt.InlTree.Parent(inlIndex) {
 		if base.Ctxt.InlTree.InlinedFunction(inlIndex) == sym {

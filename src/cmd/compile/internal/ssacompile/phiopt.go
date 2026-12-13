@@ -32,7 +32,10 @@ import (
 //
 // In this case we can replace x with a copy of b.
 func phiopt(f *ssa.Func) {
-	sdom := f.Sdom()
+	if len(f.Blocks) <= 2 {
+		return
+	}
+	var sdom ssa.SparseTree
 	for _, b := range f.Blocks {
 		if len(b.Preds) != 2 || len(b.Values) == 0 {
 			// TODO: handle more than 2 predecessors, e.g. a || b || c.
@@ -100,6 +103,9 @@ func phiopt(f *ssa.Func) {
 			// value is always computed. This guarantees that the side effects
 			// of value are not seen if a is false.
 			if v.Args[reverse].Op == ssaop.OpConstBool && v.Args[reverse].AuxInt == 1 {
+				if sdom == nil {
+					sdom = f.Sdom()
+				}
 				if tmp := v.Args[1-reverse]; sdom.IsAncestorEq(tmp.Block, b) {
 					v.Reset(ssaop.OpOrB)
 					v.SetArgs2(b0.Controls[0], tmp)
@@ -116,6 +122,9 @@ func phiopt(f *ssa.Func) {
 			// value is always computed. This guarantees that the side effects
 			// of value are not seen if a is false.
 			if v.Args[1-reverse].Op == ssaop.OpConstBool && v.Args[1-reverse].AuxInt == 0 {
+				if sdom == nil {
+					sdom = f.Sdom()
+				}
 				if tmp := v.Args[reverse]; sdom.IsAncestorEq(tmp.Block, b) {
 					v.Reset(ssaop.OpAndB)
 					v.SetArgs2(b0.Controls[0], tmp)
@@ -129,6 +138,9 @@ func phiopt(f *ssa.Func) {
 			//   if a { x = value } else { x = a } with x = a && value.
 			// Requires that value dominates x.
 			if v.Args[1-reverse] == b0.Controls[0] {
+				if sdom == nil {
+					sdom = f.Sdom()
+				}
 				if tmp := v.Args[reverse]; sdom.IsAncestorEq(tmp.Block, b) {
 					v.Reset(ssaop.OpAndB)
 					v.SetArgs2(b0.Controls[0], tmp)
@@ -143,6 +155,9 @@ func phiopt(f *ssa.Func) {
 			//   if a { x = a } else { x = value } with x = a || value.
 			// Requires that value dominates x.
 			if v.Args[reverse] == b0.Controls[0] {
+				if sdom == nil {
+					sdom = f.Sdom()
+				}
 				if tmp := v.Args[1-reverse]; sdom.IsAncestorEq(tmp.Block, b) {
 					v.Reset(ssaop.OpOrB)
 					v.SetArgs2(b0.Controls[0], tmp)
@@ -217,6 +232,9 @@ func phiopt(f *ssa.Func) {
 				continue
 			}
 
+			if sdom == nil {
+				sdom = f.Sdom()
+			}
 			pb0 := b.Preds[0].B
 			pb1 := b.Preds[1].B
 			if pb0.Kind == block.BlockIf && pb0 == sdom.Parent(b) {

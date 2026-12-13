@@ -99,6 +99,32 @@ func FindAndHash(r io.Reader, id string, bufSize int) (matches []int64, hash [32
 	return matches, hash, nil
 }
 
+// FindAndHashBytes is the in-memory fast path for FindAndHash on raw archive/object bytes.
+func FindAndHashBytes(data []byte, id string) (matches []int64, hash [32]byte) {
+	if len(id) == 0 {
+		return nil, [32]byte{}
+	}
+	zeros := make([]byte, len(id))
+	idBytes := []byte(id)
+	h := sha256.New()
+	pos := 0
+	for {
+		i := bytes.Index(data[pos:], idBytes)
+		if i < 0 {
+			h.Write(data[pos:])
+			break
+		}
+		if i > 0 {
+			h.Write(data[pos : pos+i])
+		}
+		h.Write(zeros)
+		matches = append(matches, int64(pos+i))
+		pos += i + len(id)
+	}
+	h.Sum(hash[:0])
+	return matches, hash
+}
+
 func Rewrite(w io.WriterAt, pos []int64, id string) error {
 	b := []byte(id)
 	for _, p := range pos {

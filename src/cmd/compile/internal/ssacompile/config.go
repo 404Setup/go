@@ -268,5 +268,54 @@ func newConfig(arch string, types ssa.Types, ctxt *obj.Link, optimize, softfloat
 
 	c.BuildRecipes(arch)
 
+	// Precompute register allocator constants once per Config.
+	const noReg ssaop.Register = 255
+	c.SPReg = noReg
+	c.SBReg = noReg
+	c.GReg = noReg
+	c.ZeroIntReg = noReg
+	for r := ssaop.Register(0); int(r) < len(c.Registers); r++ {
+		switch c.Registers[r].String() {
+		case "SP":
+			c.SPReg = r
+		case "SB":
+			c.SBReg = r
+		case "g":
+			c.GReg = r
+		case "ZERO":
+			c.ZeroIntReg = r
+		}
+	}
+	if c.SPReg != noReg && c.SBReg != noReg && (!c.HasGReg || c.GReg != noReg) {
+		alloc := c.GpRegMask.Union(c.FpRegMask).Union(c.SpecialRegMask).Union(c.SimdRegMask).Union(c.SimdMaskReg)
+		alloc = alloc.RemoveReg(c.SPReg).RemoveReg(c.SBReg)
+		if c.HasGReg {
+			alloc = alloc.RemoveReg(c.GReg)
+		}
+		if c.ZeroIntReg != noReg {
+			alloc = alloc.RemoveReg(c.ZeroIntReg)
+		}
+		if buildcfg.FramePointerEnabled && c.FPReg >= 0 {
+			alloc = alloc.RemoveReg(ssaop.Register(c.FPReg))
+		}
+		if ctxt.Flag_dynlink {
+			switch arch {
+			case "amd64":
+				alloc = alloc.RemoveReg(15) // R15
+			case "arm":
+				alloc = alloc.RemoveReg(9) // R9
+			case "s390x":
+				alloc = alloc.RemoveReg(11) // R11
+			}
+		}
+		c.BaseAllocatable = alloc
+		if c.LinkReg != -1 {
+			c.BaseAllocatableNoLink = alloc.RemoveReg(ssaop.Register(c.LinkReg))
+		} else {
+			c.BaseAllocatableNoLink = alloc
+		}
+		c.HasCachedRegs = true
+	}
+
 	return c
 }

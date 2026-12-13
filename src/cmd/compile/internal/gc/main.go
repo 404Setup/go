@@ -40,9 +40,9 @@ import (
 	"flag"
 	"fmt"
 	"internal/buildcfg"
-	"log"
 	"os"
 	"runtime"
+	"runtime/debug"
 )
 
 // handlePanic ensures that we print out an "internal compiler error" for any panic
@@ -57,6 +57,9 @@ func handlePanic() {
 			// Force real panic now with -h option (hcrash) - the error
 			// information will have already been printed.
 			panic(err)
+		}
+		if we, ok := err.(base.WorkerExit); ok {
+			panic(we)
 		}
 		base.Fatalf("panic: %v", err)
 	}
@@ -88,13 +91,13 @@ func Main(archInit func(*ssagen.ArchInfo)) {
 	base.DebugSSA = ssacompile.PhaseOption
 	base.ParseFlags()
 
-	if flagGCStart := base.Debug.GCStart; flagGCStart > 0 || // explicit flags overrides environment variable disable of GC boost
-		os.Getenv("GOGC") == "" && os.Getenv("GOMEMLIMIT") == "" && base.Flag.LowerC != 1 { // explicit GC knobs or no concurrency implies default heap
-		startHeapMB := int64(128)
+	if flagGCStart := base.Debug.GCStart; flagGCStart > 0 || base.Flag.LowerC == 1 {
 		if flagGCStart > 0 {
-			startHeapMB = int64(flagGCStart)
+			base.AdjustStartingHeap(uint64(flagGCStart)<<20, 0, 0, 0, base.Debug.GCAdjust == 1)
 		}
-		base.AdjustStartingHeap(uint64(startHeapMB)<<20, 0, 0, 0, base.Debug.GCAdjust == 1)
+	} else if !base.WorkerMode && os.Getenv("GOGC") == "" && os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetGCPercent(-1)
+		debug.SetMemoryLimit(1024 << 20)
 	}
 
 	types.LocalPkg = types.NewPkg(base.Ctxt.Pkgpath, "")
@@ -136,7 +139,7 @@ func Main(archInit func(*ssagen.ArchInfo)) {
 	dwarfgen.RecordFlags("B", "N", "l", "msan", "race", "asan", "shared", "dynlink", "dwarf", "dwarflocationlists", "dwarfbasentries", "smallframes", "spectre")
 
 	if !base.EnableTrace && base.Flag.LowerT {
-		log.Fatalf("compiler not built with support for -t")
+		base.FatalLogf("compiler not built with support for -t")
 	}
 
 	// Enable inlining (after RecordFlags, to avoid recording the rewritten -l).  For now:
@@ -162,7 +165,7 @@ func Main(archInit func(*ssagen.ArchInfo)) {
 		base.Ctxt.Flag_locationlists = false
 	}
 	if base.Ctxt.Flag_locationlists && len(base.Ctxt.Arch.DWARFRegisters) == 0 {
-		log.Fatalf("location lists requested but register mapping not available on %v", base.Ctxt.Arch.Name)
+		base.FatalLogf("location lists requested but register mapping not available on %v", base.Ctxt.Arch.Name)
 	}
 
 	types.ParseLangFlag()
@@ -244,7 +247,7 @@ func Main(archInit func(*ssagen.ArchInfo)) {
 		var err error
 		profile, err = pgoir.New(base.Flag.PgoProfile)
 		if err != nil {
-			log.Fatalf("%s: PGO error: %v", base.Flag.PgoProfile, err)
+			base.FatalLogf("%s: PGO error: %v", base.Flag.PgoProfile, err)
 		}
 	}
 
@@ -417,7 +420,7 @@ func Main(archInit func(*ssagen.ArchInfo)) {
 
 	if base.Flag.Bench != "" {
 		if err := writebench(base.Flag.Bench); err != nil {
-			log.Fatalf("cannot write benchmark data: %v", err)
+			base.FatalLogf("cannot write benchmark data: %v", err)
 		}
 	}
 }

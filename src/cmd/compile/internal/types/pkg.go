@@ -48,7 +48,7 @@ func NewPkg(path, name string) *Pkg {
 	} else {
 		p.Prefix = objabi.PathToPrefix(path)
 	}
-	p.Syms = make(map[string]*Sym)
+	p.Syms = make(map[string]*Sym, 32)
 	pkgMap[path] = p
 
 	return p

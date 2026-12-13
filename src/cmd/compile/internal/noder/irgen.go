@@ -56,7 +56,7 @@ func checkFiles(m posMap, noders []*noder) (*types2.Package, *types2.Info, map[*
 
 recheck:
 	// typechecking
-	ctxt := types2.NewContext()
+	ctxt := workerContext()
 	importer := gcimports{
 		ctxt:     ctxt,
 		packages: make(map[string]*types2.Package),

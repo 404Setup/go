@@ -103,6 +103,9 @@ type batch struct {
 	mutatorLoc location
 	calleeLoc  location
 	blankLoc   location
+
+	curEsc      *escape
+	labelDoFunc func(ir.Node) bool
 }
 
 // A closure holds a closure expression and its spill hole (i.e.,
@@ -174,7 +177,11 @@ func Batch(fns []*ir.Func, reassignOracles map[*ir.Func]*ir.ReassignOracle) {
 
 	for _, loc := range b.allLocs {
 		// Try to replace some non-constant expressions with literals.
-		b.rewriteWithLiterals(loc.n, loc.curfn)
+		if loc.n != nil {
+			if op := loc.n.Op(); op == ir.OMAKESLICE || op == ir.OCONVIFACE {
+				b.rewriteWithLiterals(loc.n, loc.curfn)
+			}
+		}
 
 		// Check if the node must be heap allocated for certain reasons
 		// such as OMAKESLICE for a large slice.
@@ -229,27 +236,37 @@ func (b *batch) walkFunc(fn *ir.Func) {
 	fn.SetEsc(escFuncStarted)
 
 	// Identify labels that mark the head of an unstructured loop.
-	ir.Visit(fn, func(n ir.Node) {
-		switch n.Op() {
-		case ir.OLABEL:
-			n := n.(*ir.LabelStmt)
-			if n.Label.IsBlank() {
-				break
+	if b.labelDoFunc == nil {
+		b.labelDoFunc = func(n ir.Node) bool {
+			switch n.Op() {
+			case ir.ONAME:
+				return false
+			case ir.OLITERAL, ir.ONIL, ir.OTYPE, ir.OBREAK, ir.OCONTINUE, ir.OFALL:
+				if len(n.Init()) == 0 {
+					return false
+				}
+			case ir.OLABEL:
+				n := n.(*ir.LabelStmt)
+				if !n.Label.IsBlank() {
+					if b.curEsc.labels == nil {
+						b.curEsc.labels = make(map[*types.Sym]labelState)
+					}
+					b.curEsc.labels[n.Label] = nonlooping
+				}
+			case ir.OGOTO:
+				// If we visited the label before the goto,
+				// then this is a looping label.
+				n := n.(*ir.BranchStmt)
+				if b.curEsc.labels[n.Label] == nonlooping {
+					b.curEsc.labels[n.Label] = looping
+				}
 			}
-			if e.labels == nil {
-				e.labels = make(map[*types.Sym]labelState)
-			}
-			e.labels[n.Label] = nonlooping
-
-		case ir.OGOTO:
-			// If we visited the label before the goto,
-			// then this is a looping label.
-			n := n.(*ir.BranchStmt)
-			if e.labels[n.Label] == nonlooping {
-				e.labels[n.Label] = looping
-			}
+			return ir.DoChildren(n, b.labelDoFunc)
 		}
-	})
+	}
+	b.curEsc = e
+	ir.DoChildren(fn, b.labelDoFunc)
+	b.curEsc = nil
 
 	e.block(fn.Body)
 
@@ -523,7 +540,7 @@ func (b *batch) finish(fns []*ir.Func) {
 				n.SetOp(ir.OSTR2BYTESTMP)
 			}
 		}
-		if conv, ok := n.(*ir.ConvExpr); ok && conv.Op() == ir.OSTR2BYTES && conv.X.Op() != ir.OLITERAL && loc.curfn != nil {
+		if conv, ok := n.(*ir.ConvExpr); ok && conv.Op() == ir.OSTR2BYTES && conv.X.Op() == ir.ONAME && loc.curfn != nil {
 			if ro := b.reassignOracle(loc.curfn); ro != nil {
 				if v := ro.StaticValue(conv.X); v != nil && v.Op() == ir.OLITERAL && v.Val().Kind() == constant.String {
 					if len(constant.StringVal(v.Val())) <= int(ir.MaxImplicitStackVarSize) && base.LiteralAllocHash.MatchPos(conv.Pos(), nil) {
@@ -535,7 +552,7 @@ func (b *batch) finish(fns []*ir.Func) {
 				}
 			}
 		}
-		if mk, ok := n.(*ir.MakeExpr); ok && mk.Op() == ir.OMAKESLICE && mk.Cap != nil && ir.IsSmallIntConst(mk.Cap) && mk.Len.Op() != ir.OLITERAL && !ir.AnySideEffects(mk.Len) && loc.curfn != nil {
+		if mk, ok := n.(*ir.MakeExpr); ok && mk.Op() == ir.OMAKESLICE && mk.Cap != nil && ir.IsSmallIntConst(mk.Cap) && (mk.Len.Op() == ir.ONAME || mk.Len.Op() == ir.OLEN || mk.Len.Op() == ir.OCAP) && loc.curfn != nil {
 			if ro := b.reassignOracle(loc.curfn); ro != nil {
 				capVal := ir.Int64Val(mk.Cap)
 				s := ro.StaticValue(mk.Len)

@@ -313,22 +313,32 @@ func BuildFuncDebug(ctxt *obj.Link, f *ssa.Func, loggingLevel int, stackOffset f
 
 	// Recreate the LocalSlot for each stack-only variable.
 	// This would probably be better as an output from stackframe.
-	for _, b := range f.Blocks {
-		for _, v := range b.Values {
-			if v.Op == ssaop.OpVarDef {
-				n := v.Aux.(*ir.Name)
-				if ir.IsSynthetic(n) || !ssa.IsVarWantedForDebug(n) {
-					continue
-				}
+	if f.MayHaveLocalAddr {
+		for _, b := range f.Blocks {
+			for _, v := range b.Values {
+				if v.Op == ssaop.OpVarDef {
+					n := v.Aux.(*ir.Name)
+					if ir.IsSynthetic(n) || !ssa.IsVarWantedForDebug(n) {
+						continue
+					}
 
-				if _, ok := state.VarParts[n]; !ok {
-					slot := ssa.LocalSlot{N: n, Type: v.Type, Off: 0}
-					state.Slots = append(state.Slots, slot)
-					state.VarParts[n] = []ssa.SlotID{ssa.SlotID(len(state.Slots) - 1)}
-					state.Vars = append(state.Vars, n)
+					if _, ok := state.VarParts[n]; !ok {
+						slot := ssa.LocalSlot{N: n, Type: v.Type, Off: 0}
+						state.Slots = append(state.Slots, slot)
+						state.VarParts[n] = []ssa.SlotID{ssa.SlotID(len(state.Slots) - 1)}
+						state.Vars = append(state.Vars, n)
+					}
 				}
 			}
 		}
+	}
+
+	if len(state.Vars) == 0 {
+		rval.Slots = state.Slots
+		rval.VarSlots = state.VarSlots[:0]
+		rval.Vars = state.Vars
+		rval.LocationLists = rval.LocationLists[:0]
+		return
 	}
 
 	// Fill in the var<->slot mappings.

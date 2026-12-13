@@ -37,6 +37,33 @@ func Flagparse(usage func()) {
 	flag.Parse()
 }
 
+func FlagparseErr(usage func()) error {
+	flag.Usage = usage
+	os.Args = expandArgs(os.Args)
+	return flag.CommandLine.Parse(os.Args[1:])
+}
+
+// ExitHook, if non-nil, is called instead of os.Exit by flag helpers so persistent
+// tool workers can abort a single request cleanly without exiting the process.
+var ExitHook func(code int)
+
+func exit(code int) {
+	if ExitHook != nil {
+		ExitHook(code)
+	}
+	os.Exit(code)
+}
+
+func fatal(v ...any) {
+	log.Print(v...)
+	exit(1)
+}
+
+func fatalf(format string, a ...any) {
+	log.Printf(format, a...)
+	exit(1)
+}
+
 // expandArgs expands "response files" arguments in the provided slice.
 //
 // A "response file" argument starts with '@' and the rest of that
@@ -60,7 +87,7 @@ func expandArgs(in []string) (out []string) {
 			}
 			slurp, err := os.ReadFile(s[1:])
 			if err != nil {
-				log.Fatal(err)
+				fatal(err)
 			}
 			args := ParseArgs(slurp)
 			out = append(out, expandArgs(args)...)
@@ -235,7 +262,7 @@ func (versionFlag) Set(s string) error {
 	}
 
 	fmt.Printf("%s version %s%s\n", name, buildcfg.Version, p)
-	os.Exit(0)
+	exit(0)
 	return nil
 }
 
@@ -387,7 +414,7 @@ func (f *DebugFlag) Set(debugstr string) error {
 				// ssa options have their own help
 				fmt.Printf("\t%-*s\t%s\n", maxLen, "ssa/help", "print help about SSA debugging")
 			}
-			os.Exit(0)
+			exit(0)
 		}
 
 		val, valstring, haveInt := 1, "", true
@@ -408,14 +435,14 @@ func (f *DebugFlag) Set(debugstr string) error {
 				*vp = valstring
 			case *int:
 				if !haveInt {
-					log.Fatalf("invalid debug value %v", name)
+					fatalf("invalid debug value %v", name)
 				}
 				*vp = val
 			case **bisect.Matcher:
 				var err error
 				*vp, err = bisect.New(valstring)
 				if err != nil {
-					log.Fatalf("debug flag %v: %v", name, err)
+					fatalf("debug flag %v: %v", name, err)
 				}
 			default:
 				panic("bad debugtab type")
@@ -436,7 +463,7 @@ func (f *DebugFlag) Set(debugstr string) error {
 			}
 			err := f.debugSSA(phase, flag, val, valstring)
 			if err != "" {
-				log.Fatal(err)
+				fatal(err)
 			}
 			// Setting this false for -d=ssa/... preserves old behavior
 			// of turning off concurrency for any debug flags.

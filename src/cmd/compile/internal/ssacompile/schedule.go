@@ -6,7 +6,6 @@ package ssacompile
 
 import (
 	"cmp"
-	"container/heap"
 	"slices"
 	"sort"
 
@@ -36,23 +35,48 @@ type ValHeap struct {
 	inBlockUses []bool
 }
 
-func (h ValHeap) Len() int      { return len(h.a) }
-func (h ValHeap) Swap(i, j int) { a := h.a; a[i], a[j] = a[j], a[i] }
+func (h *ValHeap) push(x *ssa.Value) {
+	h.a = append(h.a, x)
+	i := len(h.a) - 1
+	for i > 0 {
+		p := (i - 1) >> 1
+		if !h.less(i, p) {
+			break
+		}
+		h.a[i], h.a[p] = h.a[p], h.a[i]
+		i = p
+	}
+}
 
-func (h *ValHeap) Push(x any) {
-	// Push and Pop use pointer receivers because they modify the slice's length,
-	// not just its contents.
-	v := x.(*ssa.Value)
-	h.a = append(h.a, v)
+func (h *ValHeap) pop() *ssa.Value {
+	a := h.a
+	top := a[0]
+	n := len(a) - 1
+	a[0] = a[n]
+	a[n] = nil
+	h.a = a[:n]
+	if n > 1 {
+		i := 0
+		for {
+			l := 2*i + 1
+			if l >= n {
+				break
+			}
+			j := l
+			if r := l + 1; r < n && h.less(r, l) {
+				j = r
+			}
+			if !h.less(j, i) {
+				break
+			}
+			a[i], a[j] = a[j], a[i]
+			i = j
+		}
+	}
+	return top
 }
-func (h *ValHeap) Pop() any {
-	old := h.a
-	n := len(old)
-	x := old[n-1]
-	h.a = old[0 : n-1]
-	return x
-}
-func (h ValHeap) Less(i, j int) bool {
+
+func (h *ValHeap) less(i, j int) bool {
 	x := h.a[i]
 	y := h.a[j]
 	sx := h.score[x.ID]
@@ -230,10 +254,14 @@ func schedule(f *ssa.Func) {
 	inEdges := f.Cache.AllocInt32Slice(f.NumValues())
 	defer f.Cache.FreeInt32Slice(inEdges)
 
+	hasSPanchoredOrNilCheck := false
 	for _, b := range f.Blocks {
 		edges = edges[:0]
 		// Standard edges: from the argument of a value to that value.
 		for _, v := range b.Values {
+			if v.Op == ssaop.OpSPanchored || ssaop.OpcodeTable[v.Op].NilCheck {
+				hasSPanchoredOrNilCheck = true
+			}
 			if v.Op == ssaop.OpPhi {
 				// If a value is used by a phi, it does not induce
 				// a scheduling edge because that use is from the
@@ -283,7 +311,7 @@ func schedule(f *ssa.Func) {
 		priq.a = priq.a[:0]
 		for _, v := range b.Values {
 			if inEdges[v.ID] == 0 {
-				heap.Push(priq, v)
+				priq.push(v)
 			}
 		}
 
@@ -292,75 +320,83 @@ func schedule(f *ssa.Func) {
 		// to the queue, and repeat.
 		nv := len(b.Values)
 		b.Values = b.Values[:0]
-		for priq.Len() > 0 {
+		for len(priq.a) > 0 {
 			// Schedule the next schedulable value in priority order.
-			v := heap.Pop(priq).(*ssa.Value)
+			v := priq.pop()
 			b.Values = append(b.Values, v)
 
 			// Find all the scheduling edges out from this value.
 			i := sort.Search(len(edges), func(i int) bool {
 				return edges[i].x.ID >= v.ID
 			})
-			j := sort.Search(len(edges), func(i int) bool {
-				return edges[i].x.ID > v.ID
-			})
 			// Decrement inEdges for each target of edges from v.
-			for _, e := range edges[i:j] {
-				inEdges[e.y.ID]--
-				if inEdges[e.y.ID] == 0 {
-					heap.Push(priq, e.y)
+			for ; i < len(edges) && edges[i].x.ID == v.ID; i++ {
+				y := edges[i].y
+				inEdges[y.ID]--
+				if inEdges[y.ID] == 0 {
+					priq.push(y)
 				}
 			}
 		}
 		if len(b.Values) != nv {
 			f.Fatalf("schedule does not include all values in block %s\n%+v", b, f)
 		}
-	}
-
-	// Remove SPanchored now that we've scheduled.
-	// Also unlink nil checks now that ordering is assured
-	// between the nil check and the uses of the nil-checked pointer.
-	for _, b := range f.Blocks {
-		for _, v := range b.Values {
-			for i, a := range v.Args {
-				for a.Op == ssaop.OpSPanchored || ssaop.OpcodeTable[a.Op].NilCheck {
-					a = a.Args[0]
-					v.SetArg(i, a)
+		if !hasSPanchoredOrNilCheck {
+			for _, c := range b.ControlValues() {
+				if c.Op == ssaop.OpSPanchored || ssaop.OpcodeTable[c.Op].NilCheck {
+					hasSPanchoredOrNilCheck = true
+					break
 				}
-			}
-		}
-		for i, c := range b.ControlValues() {
-			for c.Op == ssaop.OpSPanchored || ssaop.OpcodeTable[c.Op].NilCheck {
-				c = c.Args[0]
-				b.ReplaceControl(i, c)
 			}
 		}
 	}
-	for _, b := range f.Blocks {
-		i := 0
-		for _, v := range b.Values {
-			if v.Op == ssaop.OpSPanchored {
-				// Free this value
-				if v.Uses != 0 {
-					base.Fatalf("SPAnchored still has %d uses", v.Uses)
-				}
-				v.ResetArgs()
-				f.FreeValue(v)
-			} else {
-				if ssaop.OpcodeTable[v.Op].NilCheck {
-					if v.Uses != 0 {
-						base.Fatalf("nilcheck still has %d uses", v.Uses)
+
+	if hasSPanchoredOrNilCheck {
+		// Remove SPanchored now that we've scheduled.
+		// Also unlink nil checks now that ordering is assured
+		// between the nil check and the uses of the nil-checked pointer.
+		for _, b := range f.Blocks {
+			for _, v := range b.Values {
+				for i, a := range v.Args {
+					for a.Op == ssaop.OpSPanchored || ssaop.OpcodeTable[a.Op].NilCheck {
+						a = a.Args[0]
+						v.SetArg(i, a)
 					}
-					// We can't delete the nil check, but we mark
-					// it as having void type so regalloc won't
-					// try to allocate a register for it.
-					v.Type = types.TypeVoid
 				}
-				b.Values[i] = v
-				i++
+			}
+			for i, c := range b.ControlValues() {
+				for c.Op == ssaop.OpSPanchored || ssaop.OpcodeTable[c.Op].NilCheck {
+					c = c.Args[0]
+					b.ReplaceControl(i, c)
+				}
 			}
 		}
-		b.TruncateValues(i)
+		for _, b := range f.Blocks {
+			i := 0
+			for _, v := range b.Values {
+				if v.Op == ssaop.OpSPanchored {
+					// Free this value
+					if v.Uses != 0 {
+						base.Fatalf("SPAnchored still has %d uses", v.Uses)
+					}
+					v.ResetArgs()
+					f.FreeValue(v)
+				} else {
+					if ssaop.OpcodeTable[v.Op].NilCheck {
+						if v.Uses != 0 {
+							base.Fatalf("nilcheck still has %d uses", v.Uses)
+						}
+						// We can't delete the nil check, but we mark
+						// it as having void type so regalloc won't
+						// try to allocate a register for it.
+						v.Type = types.TypeVoid
+					}
+					b.Values[i] = v
+					i++
+				}
+			}
+			b.TruncateValues(i)
+		}
 	}
 
 	f.Scheduled = true

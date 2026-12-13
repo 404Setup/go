@@ -91,20 +91,31 @@ func main() {
 
 func readIdxFile(path string) (map[string]string, error) {
 	const (
-		idxHeaderSize = 16
-		idxRecSize    = 96
+		idxRecSize = 96
+		idxFlagOcc = uint32(1 << 0)
 	)
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	if len(data) < idxHeaderSize || string(data[:8]) != "GOIDX01\n" {
+	var hdrSize int
+	var checkOcc bool
+	switch {
+	case len(data) >= 16 && string(data[:8]) == "GOIDX01\n":
+		hdrSize = 16
+	case len(data) >= 32 && string(data[:3]) == "IDX" && data[7] == '\n':
+		hdrSize = 32
+		checkOcc = true
+	default:
 		return nil, errors.New("invalid idx header")
 	}
-	validLen := idxHeaderSize + ((len(data)-idxHeaderSize)/idxRecSize)*idxRecSize
+	validLen := hdrSize + ((len(data)-hdrSize)/idxRecSize)*idxRecSize
 	res := make(map[string]string)
-	for off := idxHeaderSize; off < validLen; off += idxRecSize {
+	for off := hdrSize; off < validLen; off += idxRecSize {
 		rec := data[off : off+idxRecSize]
+		if checkOcc && binary.LittleEndian.Uint32(rec[88:92])&idxFlagOcc == 0 {
+			continue
+		}
 		if crc32.ChecksumIEEE(rec[:92]) != binary.LittleEndian.Uint32(rec[92:96]) {
 			continue
 		}

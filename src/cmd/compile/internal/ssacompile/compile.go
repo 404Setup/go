@@ -80,9 +80,42 @@ func (_ Compiler) Compile(f *ssa.Func, htmlWriter ssa.HTMLWriter) {
 	// some other value inside a pass function, without interfering with other
 	// functions
 	var p ssa.Pass
+	deadDirty := true
+	optDirty := true
 	for _, p = range passes {
 		if !f.Config.Optimize && !p.Required || p.Disabled {
 			continue
+		}
+		if p.SingleBlockSkip && len(f.Blocks) <= 1 && (len(f.Blocks) == 0 || len(f.Entry.Succs) == 0) && !f.HTMLWriter.Enabled() {
+			continue
+		}
+		switch p.Name {
+		case "middle opt", "late opt":
+			if !optDirty && !f.HTMLWriter.Enabled() && !f.Log() && !p.Time && !p.Mem && p.Dump == nil {
+				continue
+			}
+		case "fast math":
+			if !base.Flag.Fmth {
+				continue
+			}
+			deadDirty = true
+			optDirty = true
+		case "o2 loop unroll", "o2 deadcode":
+			if !base.Flag.O2 {
+				continue
+			}
+			deadDirty = true
+			optDirty = true
+		case "o3 deadcode", "o3 loop version", "o3 loop vec", "o3 loop unroll":
+			if !base.Flag.O3 {
+				continue
+			}
+			deadDirty = true
+			optDirty = true
+		case "opt deadcode", "lowered deadcode", "lowered deadcode for cse", "late deadcode", "early deadcode", "pre-opt deadcode", "decompose deadcode", "gcse deadcode", "generic deadcode", "flagalloc deadcode":
+			if !deadDirty && !f.HTMLWriter.Enabled() {
+				continue
+			}
 		}
 		f.Pass = &p
 		f.HTMLWriter = htmlWriter
@@ -108,9 +141,77 @@ func (_ Compiler) Compile(f *ssa.Func, htmlWriter ssa.HTMLWriter) {
 			}
 		}
 
-		tStart := time.Now()
-		p.Fn(f)
-		tEnd := time.Now()
+		needTiming := f.Log() || htmlWriter.Enabled() || p.Time || p.Mem
+		var tStart, tEnd time.Time
+		if needTiming {
+			tStart = time.Now()
+		}
+		switch p.Name {
+		case "opt", "middle opt", "late opt":
+			if optChanged(f) {
+				deadDirty = true
+			}
+			optDirty = false
+		case "lower":
+			if lowerChanged(f) {
+				deadDirty = true
+			}
+		case "late lower":
+			if lateLowerChanged(f) {
+				deadDirty = true
+			}
+		case "early phielim and copyelim", "late phielim and copyelim":
+			if copyelimChanged(f) {
+				deadDirty = true
+				optDirty = true
+			}
+		case "zero arg cse":
+			if zcseChanged(f) {
+				deadDirty = true
+				optDirty = true
+			}
+		case "generic cse", "lowered cse":
+			if cseChanged(f) {
+				deadDirty = true
+				optDirty = true
+			}
+		case "elim unread autos":
+			if elimUnreadAutosChanged(f) {
+				deadDirty = true
+			}
+		case "tighten tuple selectors":
+			if tightenTupleSelectorsChanged(f) {
+				deadDirty = true
+			}
+		case "divisible":
+			if divisiblePassChanged(f) {
+				deadDirty = true
+				optDirty = true
+			}
+		case "divmod":
+			if divmodPassChanged(f) {
+				deadDirty = true
+				optDirty = true
+			}
+		case "nilcheckelim":
+			if f.MayHaveNilCheck {
+				p.Fn(f)
+				deadDirty = true
+				optDirty = true
+			}
+		case "checkLower":
+			p.Fn(f)
+		case "opt deadcode", "lowered deadcode", "lowered deadcode for cse", "late deadcode", "early deadcode", "pre-opt deadcode", "decompose deadcode", "gcse deadcode", "generic deadcode", "flagalloc deadcode":
+			deadcode(f)
+			deadDirty = false
+		default:
+			p.Fn(f)
+			deadDirty = true
+			optDirty = true
+		}
+		if needTiming {
+			tEnd = time.Now()
+		}
 
 		// Need something less crude than "Log the whole intermediate result".
 		if f.Log() || htmlWriter.Enabled() {
@@ -415,7 +516,7 @@ var passes = [...]ssa.Pass{
 	{Name: "number lines", Fn: numberLines, Required: true},
 	{Name: "early phielim and copyelim", Fn: copyelim},
 	{Name: "early deadcode", Fn: deadcode}, // remove generated dead code to avoid doing pointless work during opt
-	{Name: "short circuit", Fn: shortcircuit},
+	{Name: "short circuit", Fn: shortcircuit, SingleBlockSkip: true},
 	{Name: "decompose user", Fn: decomposeUser, Required: true},
 	{Name: "pre-opt deadcode", Fn: deadcode},
 	{Name: "opt", Fn: opt, Required: true},
@@ -423,7 +524,7 @@ var passes = [...]ssa.Pass{
 	{Name: "opt deadcode", Fn: deadcode, Required: true}, // remove any blocks orphaned during opt
 	{Name: "generic cse", Fn: cse},
 	{Name: "fast math", Fn: fastmath},
-	{Name: "phiopt", Fn: phiopt},
+	{Name: "phiopt", Fn: phiopt, SingleBlockSkip: true},
 	{Name: "gcse deadcode", Fn: deadcode, Required: true}, // clean out after cse and phiopt
 	{Name: "nilcheckelim", Fn: nilcheckelim},
 	{Name: "prove", Fn: prove},
@@ -431,7 +532,7 @@ var passes = [...]ssa.Pass{
 	{Name: "divmod", Fn: divmodPass, Required: true},
 	{Name: "middle opt", Fn: opt, Required: true},
 	{Name: "known bits", Fn: ssa.KnownBits},
-	{Name: "early fuse", Fn: fuseEarly},
+	{Name: "early fuse", Fn: fuseEarly, SingleBlockSkip: true},
 	{Name: "expand calls", Fn: expandCalls, Required: true},
 	{Name: "decompose builtin", Fn: postExpandCallsDecompose, Required: true},
 	{Name: "decompose deadcode", Fn: deadcode}, // dead uses of a local's address left by earlier passes would otherwise disqualify it in decompose addr and mem2reg
@@ -439,24 +540,25 @@ var passes = [...]ssa.Pass{
 	{Name: "mem2reg", Fn: mem2reg},
 	{Name: "ptr stats", Fn: ptrStats},
 	{Name: "softfloat", Fn: softfloat, Required: true},
-	{Name: "branchelim", Fn: branchelim},
+	{Name: "branchelim", Fn: branchelim, SingleBlockSkip: true},
 	{Name: "late opt", Fn: opt, Required: true},
 	{Name: "dead auto elim", Fn: elimDeadAutosGeneric},
-	{Name: "sccp", Fn: sccp},
+	{Name: "sccp", Fn: sccp, SingleBlockSkip: true},
 	{Name: "generic deadcode", Fn: deadcode, Required: true}, // remove dead stores, which otherwise mess up store chain
-	{Name: "o2 loop unroll", Fn: o2LoopUnroll},
+	{Name: "o2 loop unroll", Fn: o2LoopUnroll, SingleBlockSkip: true},
 	{Name: "o2 deadcode", Fn: o2Deadcode},
 	{Name: "o3 deadcode", Fn: o3Deadcode},
-	{Name: "o3 loop version", Fn: o3LoopVersion},
-	{Name: "o3 loop vec", Fn: o3LoopVec},
-	{Name: "o3 loop unroll", Fn: o3LoopUnroll},
-	{Name: "late fuse", Fn: fuseLate},
+	{Name: "o3 loop version", Fn: o3LoopVersion, SingleBlockSkip: true},
+	{Name: "o3 loop vec", Fn: o3LoopVec, SingleBlockSkip: true},
+	{Name: "o3 loop unroll", Fn: o3LoopUnroll, SingleBlockSkip: true},
+	{Name: "late fuse", Fn: fuseLate, SingleBlockSkip: true},
 	{Name: "check bce", Fn: checkbce},
 	{Name: "dse", Fn: dse},
 	{Name: "memcombine", Fn: memcombine},
 	{Name: "writebarrier", Fn: writebarrier, Required: true}, // expand write barrier ops
 	{Name: "insert resched checks", Fn: insertLoopReschedChecks,
-		Disabled: !buildcfg.Experiment.PreemptibleLoops}, // insert resched checks in loops.
+		Disabled:        !buildcfg.Experiment.PreemptibleLoops, // insert resched checks in loops.
+		SingleBlockSkip: true},
 	{Name: "cpufeatures", Fn: cpufeatures, Required: buildcfg.Experiment.SIMDStable, Disabled: !buildcfg.Experiment.SIMDStable},
 	{Name: "fold cpu features", Fn: foldCPUFeatures},
 	{Name: "rewrite tern", Fn: rewriteTern, Required: false, Disabled: !buildcfg.Experiment.SIMDStable},
@@ -471,22 +573,22 @@ var passes = [...]ssa.Pass{
 	{Name: "tighten tuple selectors", Fn: tightenTupleSelectors, Required: true},
 	{Name: "lowered deadcode", Fn: deadcode, Required: true},
 	{Name: "checkLower", Fn: checkLower, Required: true},
-	{Name: "loop invariant", Fn: licm},
+	{Name: "loop invariant", Fn: licm, SingleBlockSkip: true},
 	{Name: "late phielim and copyelim", Fn: copyelim},
-	{Name: "tighten", Fn: tighten, Required: true}, // move values closer to their uses
+	{Name: "tighten", Fn: tighten, Required: true, SingleBlockSkip: true}, // move values closer to their uses
 	// TODO: fix 80102 and re-enable.
 	//{name: "merge conditional branches", fn: mergeConditionalBranches}, // generate conditional comparison instructions on ARM64 architecture
 	{Name: "late deadcode", Fn: deadcode},
 	{Name: "critical", Fn: critical, Required: true}, // remove critical edges
-	{Name: "phi tighten", Fn: phiTighten},            // place rematerializable phi args near uses to reduce value lifetimes
-	{Name: "likelyadjust", Fn: likelyadjust},
+	{Name: "phi tighten", Fn: phiTighten, SingleBlockSkip: true}, // place rematerializable phi args near uses to reduce value lifetimes
+	{Name: "likelyadjust", Fn: likelyadjust, SingleBlockSkip: true},
 	{Name: "layout", Fn: layout, Required: true},     // schedule blocks
 	{Name: "schedule", Fn: schedule, Required: true}, // schedule values
 	{Name: "late nilcheck", Fn: nilcheckelim2},
 	{Name: "flagalloc", Fn: flagalloc, Required: true}, // allocate flags register
 	{Name: "regalloc", Fn: regalloc, Required: true},   // allocate int & float registers + stack slots
-	{Name: "loop rotate", Fn: loopRotate},
-	{Name: "trim", Fn: trim}, // remove empty blocks
+	{Name: "loop rotate", Fn: loopRotate, SingleBlockSkip: true},
+	{Name: "trim", Fn: trim, SingleBlockSkip: true}, // remove empty blocks
 }
 
 // Double-check phase ordering constraints.

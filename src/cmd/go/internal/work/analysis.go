@@ -93,6 +93,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 
 	"cmd/go/internal/cache"
 	"cmd/go/internal/cfg"
@@ -109,11 +110,12 @@ type analysisResult struct {
 	passes   map[int]analysisOutput // analyzer index -> pass file
 }
 
-// An analysisOutput is a file in the cache and its output ID, plus,
+// An analysisOutput is a cached analysis artifact and its output ID, plus,
 // for a pass file, information read from it (see readPassInfo).
 type analysisOutput struct {
 	file    string
 	id      cache.OutputID
+	data    []byte
 	factsID cache.OutputID    // for pass files of analyzers that use facts
 	trivial bool              // pass file has no facts, no failure, and was not skipped
 	failure *protocol.Failure // failure of the pass
@@ -149,6 +151,48 @@ type analysisState struct {
 	// plan is set by the analysismeta action, before any
 	// analysisvet action runs, if the metadata is available.
 	plan *analysisPlan
+
+	// files lazily materializes packed cache hits into $WORK/analysis
+	// only when a downstream vet tool invocation needs a file path.
+	filesMu sync.Mutex
+	files   map[cache.OutputID]string
+}
+
+func (st *analysisState) ensureFile(b *Builder, out analysisOutput) (string, error) {
+	if out.file != "" {
+		return out.file, nil
+	}
+	if cfg.BuildN || b.WorkDir == "" || b.IsCmdList {
+		if cfg.BuildN && b.WorkDir != "" && !b.IsCmdList {
+			return filepath.Join(b.WorkDir, "analysis", fmt.Sprintf("%x", out.id)), nil
+		}
+		return cache.Default().OutputFile(out.id), nil
+	}
+	st.filesMu.Lock()
+	if p, ok := st.files[out.id]; ok {
+		st.filesMu.Unlock()
+		return p, nil
+	}
+	st.filesMu.Unlock()
+
+	dir := filepath.Join(b.WorkDir, "analysis")
+	if err := os.MkdirAll(dir, 0o777); err != nil {
+		return "", err
+	}
+	dst := filepath.Join(dir, fmt.Sprintf("%x", out.id))
+	st.filesMu.Lock()
+	defer st.filesMu.Unlock()
+	if st.files == nil {
+		st.files = make(map[cache.OutputID]string)
+	}
+	if p, ok := st.files[out.id]; ok {
+		return p, nil
+	}
+	if err := os.WriteFile(dst, out.data, 0o666); err != nil {
+		return "", err
+	}
+	st.files[out.id] = dst
+	return dst, nil
 }
 
 // An analysisPlan holds the metadata of the analysis tool's analyzers
@@ -896,8 +940,8 @@ func (b *Builder) analysisVet(ctx context.Context, a *Action) error {
 	c := cache.Default()
 	get := func(key cache.ActionID) (analysisOutput, bool) {
 		if !cfg.BuildA {
-			if file, entry, err := cache.GetFile(c, key); err == nil {
-				return analysisOutput{file: file, id: entry.OutputID}, true
+			if data, entry, err := cache.GetBytes(c, key); err == nil {
+				return analysisOutput{id: entry.OutputID, data: data}, true
 			}
 		}
 		return analysisOutput{}, false
@@ -909,7 +953,7 @@ func (b *Builder) analysisVet(ctx context.Context, a *Action) error {
 			res.types = out
 		}
 	}
-	needTypes := res.types.file == ""
+	needTypes := res.types.file == "" && res.types.data == nil
 	var missing []int
 	for _, index := range plan.need[a] {
 		if out, ok := get(passKey(index)); ok && out.readPassInfo() == nil {
@@ -938,7 +982,11 @@ func (b *Builder) analysisVet(ctx context.Context, a *Action) error {
 			Report:       []int{},
 		}
 		for _, a1 := range deps {
-			areq.TypeImports[a1.Package.ImportPath] = analysisResultOf(a1).types.file
+			f, err := st.ensureFile(b, analysisResultOf(a1).types)
+			if err != nil {
+				return err
+			}
+			areq.TypeImports[a1.Package.ImportPath] = f
 		}
 		if needTypes {
 			areq.TypeExport = a.Objdir + "types"
@@ -956,7 +1004,11 @@ func (b *Builder) analysisVet(ctx context.Context, a *Action) error {
 						// A trivial pass file need not be read:
 						// a missing entry denotes no facts.
 						if out, ok := analysisResultOf(a1).passes[h2]; ok && !out.trivial {
-							files[a1.Package.ImportPath] = out.file
+							f, err := st.ensureFile(b, out)
+							if err != nil {
+								return err
+							}
+							files[a1.Package.ImportPath] = f
 						}
 					}
 					areq.Facts[h2] = files
@@ -982,16 +1034,15 @@ func (b *Builder) analysisVet(ctx context.Context, a *Action) error {
 
 		// Save the outputs in the cache.
 		put := func(key cache.ActionID, file string) (analysisOutput, error) {
-			f, err := os.Open(file)
+			data, err := os.ReadFile(file)
 			if err != nil {
 				return analysisOutput{}, err
 			}
-			defer f.Close()
-			id, _, err := c.Put(key, f)
+			id, _, err := cache.PutBytesAsync(c, key, data, false, "")
 			if err != nil {
 				return analysisOutput{}, err
 			}
-			return analysisOutput{file: c.OutputFile(id), id: id}, nil
+			return analysisOutput{file: file, id: id, data: data}, nil
 		}
 		if needTypes {
 			data, err := os.ReadFile(areq.TypeErrors)
@@ -1078,7 +1129,7 @@ func (b *Builder) analysisReport(ctx context.Context, r *Action) error {
 				// Every reported analyzer is in plan.need[a].
 				return fmt.Errorf("internal error: no pass file for analyzer %s", plan.analyzers[index].Name)
 			}
-			pf, err := protocol.ReadPass(out.file)
+			pf, err := out.decodePass()
 			if err != nil {
 				return err
 			}
@@ -1106,6 +1157,17 @@ func (b *Builder) analysisReport(ctx context.Context, r *Action) error {
 	return nil
 }
 
+func (out *analysisOutput) decodePass() (*protocol.Pass, error) {
+	if out.data != nil {
+		name := out.file
+		if name == "" {
+			name = fmt.Sprintf("cache:%x", out.id)
+		}
+		return protocol.DecodePass(name, out.data)
+	}
+	return protocol.ReadPass(out.file)
+}
+
 // readPassInfo reads the pass file out.file, written by the analysis
 // tool, and sets the other fields of out from it.
 //
@@ -1117,7 +1179,7 @@ func (b *Builder) analysisReport(ctx context.Context, r *Action) error {
 // was not skipped. The analysis of an importer need not read a
 // trivial pass file.
 func (out *analysisOutput) readPassInfo() error {
-	pf, err := protocol.ReadPass(out.file)
+	pf, err := out.decodePass()
 	if err != nil {
 		return err
 	}

@@ -84,6 +84,7 @@ func (b *Builder) Do(ctx context.Context, root *Action) {
 		// If we're doing real work, take time at the end to trim the cache.
 		c := cache.Default()
 		defer func() {
+			b.closeCompileWorkers()
 			if err := c.Close(); err != nil {
 				base.Fatalf("go: failed to trim cache: %v", err)
 			}
@@ -102,6 +103,13 @@ func (b *Builder) Do(ctx context.Context, root *Action) {
 	// to do what it would have done first in a simple depth-first
 	// dependency order traversal.
 	all := actionList(root)
+	compileCount := 0
+	for _, a := range all {
+		if a.Mode == "build" && a.Package != nil {
+			compileCount += 1 + len(a.Package.SFiles)
+		}
+	}
+	b.compileBuildCount = compileCount
 	progress := b.startProgress(all)
 	if progress != nil {
 		defer func() { progress.finish(root.Failed != nil || base.GetExitStatus() != 0) }()
@@ -787,10 +795,14 @@ func (b *Builder) buildExport(ctx context.Context, a *Action) (err error) {
 	}
 	for _, a1 := range a.Deps {
 		p1 := a1.Package
-		if p1 == nil || p1.ImportPath == "" || a1.built == "" {
+		if p1 == nil || p1.ImportPath == "" || (a1.built == "" && a1.builtPack == "") {
 			continue
 		}
-		fmt.Fprintf(&icfg, "packagefile %s=%s\n", p1.ImportPath, a1.built)
+		if a1.builtPack != "" && len(cfg.BuildToolexec) == 0 && cfg.BuildToolchainName == "gc" {
+			fmt.Fprintf(&icfg, "packagepack %s=%s\n", p1.ImportPath, a1.builtPack)
+		} else {
+			fmt.Fprintf(&icfg, "packagefile %s=%s\n", p1.ImportPath, b.ensureBuiltFile(a1))
+		}
 	}
 
 	// Prepare Go embed config if needed.
@@ -901,8 +913,10 @@ func (b *Builder) buildObject(ctx context.Context, a *Action) error {
 	}
 	if ep == nil {
 		a.built = exportAction.built
+		a.builtPack = exportAction.builtPack
+		a.builtOutputID = exportAction.builtOutputID
 		if b.NeedExport {
-			p.Export = a.built
+			p.Export = b.ensureBuiltFile(a)
 			p.BuildID = a.buildID
 		}
 		return nil
@@ -1115,11 +1129,11 @@ func (b *Builder) findCachedObjdirFile(a *Action, c cache.Cache, name string) (s
 }
 
 func (b *Builder) loadCachedObjdirFile(a *Action, c cache.Cache, name string) error {
-	cached, err := b.findCachedObjdirFile(a, c, name)
+	data, _, err := cache.GetBytes(c, cache.Subkey(a.actionID, name))
 	if err != nil {
-		return err
+		return fmt.Errorf("loading cached file %s: %w", name, err)
 	}
-	return b.Shell(a).CopyFile(a.Objdir+name, cached, 0666, true)
+	return b.Shell(a).writeFile(a.Objdir+name, data)
 }
 
 func (b *Builder) hasWorkDirFiles(srcfiles []string) bool {
@@ -1776,7 +1790,7 @@ func (b *Builder) ReportDeferredVetError(a *Action) {
 func (b *Builder) vet(ctx context.Context, a *Action) error {
 	a.Failed = nil // vet of dependency may have failed but we can still succeed
 	for _, a1 := range a.Deps {
-		if a1.Failed != nil && (a1.Mode != "vet" || a1.built == "") {
+		if a1.Failed != nil && (a1.Mode != "vet" || (a1.built == "" && a1.builtPack == "")) {
 			// A dependency failed to produce export data or cgo outputs. Skip vet check.
 			a.Failed = a1.Failed
 			return nil
@@ -1917,9 +1931,10 @@ func (b *Builder) vet(ctx context.Context, a *Action) error {
 		case "cgo run":
 			fmt.Fprintf(h, "%s %x\n", a1.Mode, a1.actionID)
 		case "vet":
-			if a1.built != "" {
+			if a1.builtOutputID != (cache.OutputID{}) {
+				fmt.Fprintf(h, "vetout %q %s\n", a1.Package.ImportPath, buildid.HashToString(a1.builtOutputID))
+			} else if a1.built != "" {
 				fmt.Fprintf(h, "vetout %q %s\n", a1.Package.ImportPath, b.fileHash(a1.built))
-				vcfg.PackageVetx[a1.Package.ImportPath] = a1.built
 			}
 		}
 	}
@@ -1937,40 +1952,42 @@ func (b *Builder) vet(ctx context.Context, a *Action) error {
 		// We need to retrieve them all, or none:
 		// the effect must be transactional.
 		var (
-			vetxFile   string    // name of cached .vetx file
+			vetxEntry  cache.Entry
 			fixArchive string    // name of cached .fix.zip file
 			stdout     io.Reader // cached stdout stream
 		)
 
-		// Obtain location of cached .vetx file.
-		vetxFile, _, err := cache.GetFile(c, id)
+		// Obtain cached .vetx entry without materializing a loose file in GOCACHE.
+		var err error
+		vetxEntry, err = c.Get(id)
 		if err != nil {
 			goto cachemiss
 		}
 
 		// Obtain location of cached .fix.zip file (if needed).
 		if a.needFix {
-			file, _, err := cache.GetFile(c, fixArchiveKey)
+			fixBytes, fixEntry, err := cache.GetBytes(c, fixArchiveKey)
+			if err != nil {
+				goto cachemiss
+			}
+			file, err := b.extractWorkFile(fixEntry.OutputID, ".fix.zip", fixBytes)
 			if err != nil {
 				goto cachemiss
 			}
 			fixArchive = file
 		}
 
-		// Copy cached .stdout file to stdout.
-		file, _, err := cache.GetFile(c, stdoutKey)
+		// Read cached .stdout directly without materializing a loose file.
+		stdoutBytes, _, err := cache.GetBytes(c, stdoutKey)
 		if err != nil {
 			goto cachemiss
 		}
-		f, err := os.Open(file)
-		if err != nil {
-			goto cachemiss
-		}
-		defer f.Close() // ignore error (can't fail)
-		stdout = f
+		stdout = bytes.NewReader(stdoutBytes)
 
 		// Cache hit: commit transaction.
-		a.built = vetxFile
+		a.actionID = id
+		a.builtOutputID = vetxEntry.OutputID
+		a.builtPack = "vet"
 		a.FixArchive = fixArchive
 		if err := VetHandleStdout(stdout); err != nil {
 			return err // internal error (don't fall through to cachemiss)
@@ -1981,6 +1998,13 @@ func (b *Builder) vet(ctx context.Context, a *Action) error {
 cachemiss:
 	if err := sh.Mkdir(a.Objdir); err != nil {
 		return err
+	}
+	for _, a1 := range a.Deps {
+		if a1.Mode == "vet" && (a1.built != "" || a1.builtPack != "") {
+			if f := b.ensureVetxFile(a1); f != "" {
+				vcfg.PackageVetx[a1.Package.ImportPath] = f
+			}
+		}
 	}
 
 	js, err := json.Marshal(vcfg)
@@ -2076,7 +2100,10 @@ cachemiss:
 	// Save facts last so that a cache hit on id implies fixArchiveKey
 	// and stdoutKey have already been written.
 	if vetxErr == nil {
-		cache.Default().Put(id, vetx) // ignore error
+		if oid, _, perr := cache.Default().Put(id, vetx); perr == nil {
+			a.actionID = id
+			a.builtOutputID = oid
+		}
 	}
 
 	return nil
@@ -2329,7 +2356,15 @@ func (b *Builder) link(ctx context.Context, a *Action) (err error) {
 		}
 	}
 
-	if err := BuildToolchain.ld(b, a, a.Target, importcfg, a.Deps[0].built); err != nil {
+	mainpkg := a.Deps[0].built
+	if mainpkg == "" && a.Deps[0].builtPack != "" {
+		if len(cfg.BuildToolexec) == 0 && cfg.BuildToolchainName == "gc" {
+			mainpkg = "pack:" + a.Deps[0].builtPack
+		} else {
+			mainpkg = b.ensureBuiltFile(a.Deps[0])
+		}
+	}
+	if err := BuildToolchain.ld(b, a, a.Target, importcfg, mainpkg); err != nil {
 		return err
 	}
 
@@ -2342,6 +2377,92 @@ func (b *Builder) link(ctx context.Context, a *Action) (err error) {
 	return nil
 }
 
+func (b *Builder) extractWorkFile(id cache.OutputID, ext string, data []byte) (string, error) {
+	if cfg.BuildN || b.WorkDir == "" || b.IsCmdList {
+		if cfg.BuildN && b.WorkDir != "" && !b.IsCmdList {
+			return filepath.Join(b.WorkDir, "extract", fmt.Sprintf("%x%s", id, ext)), nil
+		}
+		return cache.Default().OutputFile(id), nil
+	}
+	key := fmt.Sprintf("%x%s", id, ext)
+	b.id.Lock()
+	if f, ok := b.extractedFiles[key]; ok {
+		b.id.Unlock()
+		return f, nil
+	}
+	b.id.Unlock()
+
+	dir := filepath.Join(b.WorkDir, "extract")
+	if err := os.MkdirAll(dir, 0o777); err != nil {
+		return "", err
+	}
+	dst := filepath.Join(dir, key)
+	tmp, err := os.CreateTemp(dir, "tmp-*")
+	if err != nil {
+		return "", err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return "", err
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
+		os.Remove(tmpName)
+		return "", err
+	}
+
+	b.id.Lock()
+	if b.extractedFiles == nil {
+		b.extractedFiles = make(map[string]string)
+	}
+	b.extractedFiles[key] = dst
+	b.id.Unlock()
+	return dst, nil
+}
+
+func (b *Builder) ensureExtractedCacheFile(a *Action, ext string) string {
+	if a.built != "" {
+		return a.built
+	}
+	if a.builtPack == "" {
+		return ""
+	}
+	if cfg.BuildN {
+		if !b.IsCmdList && !b.NeedExport && b.WorkDir != "" {
+			return filepath.Join(b.WorkDir, "extract", fmt.Sprintf("%x%s", a.builtOutputID, ext))
+		}
+		return cache.Default().OutputFile(a.builtOutputID)
+	}
+	if !b.IsCmdList && !b.NeedExport && b.WorkDir != "" && a.actionID != (cache.ActionID{}) {
+		key := fmt.Sprintf("%x%s", a.builtOutputID, ext)
+		b.id.Lock()
+		f, ok := b.extractedFiles[key]
+		b.id.Unlock()
+		if ok {
+			return f
+		}
+		if data, _, err := cache.GetBytes(cache.Default(), a.actionID); err == nil {
+			if dst, err := b.extractWorkFile(a.builtOutputID, ext, data); err == nil {
+				return dst
+			}
+		}
+	}
+	return cache.Default().OutputFile(a.builtOutputID)
+}
+
+func (b *Builder) ensureVetxFile(a *Action) string {
+	return b.ensureExtractedCacheFile(a, ".vetx")
+}
+
+func (b *Builder) ensureBuiltFile(a *Action) string {
+	return b.ensureExtractedCacheFile(a, ".a")
+}
+
 func (b *Builder) writeLinkImportcfg(a *Action, file string) error {
 	// Prepare Go import cfg.
 	var icfg bytes.Buffer
@@ -2350,7 +2471,11 @@ func (b *Builder) writeLinkImportcfg(a *Action, file string) error {
 		if p1 == nil {
 			continue
 		}
-		fmt.Fprintf(&icfg, "packagefile %s=%s\n", p1.ImportPath, a1.built)
+		if a1.builtPack != "" && len(cfg.BuildToolexec) == 0 && cfg.BuildToolchainName == "gc" {
+			fmt.Fprintf(&icfg, "packagepack %s=%s\n", p1.ImportPath, a1.builtPack)
+		} else {
+			fmt.Fprintf(&icfg, "packagefile %s=%s\n", p1.ImportPath, b.ensureBuiltFile(a1))
+		}
 		if p1.Shlib != "" {
 			fmt.Fprintf(&icfg, "packageshlib %s=%s\n", p1.ImportPath, p1.Shlib)
 		}
@@ -2570,11 +2695,15 @@ func (b *Builder) linkSharedActionID(a *Action) cache.ActionID {
 	// Input files.
 	for _, a1 := range a.Deps {
 		p1 := a1.Package
-		if a1.built == "" {
+		if a1.built == "" && a1.builtPack == "" {
 			continue
 		}
 		if p1 != nil {
-			fmt.Fprintf(h, "packagefile %s=%s\n", p1.ImportPath, buildObjectID(b.buildID(a1.built)))
+			id := a1.buildID
+			if id == "" {
+				id = b.buildID(b.ensureBuiltFile(a1))
+			}
+			fmt.Fprintf(h, "packagefile %s=%s\n", p1.ImportPath, buildObjectID(id))
 			if p1.Shlib != "" {
 				fmt.Fprintf(h, "packageshlib %s=%s\n", p1.ImportPath, buildObjectID(b.buildID(p1.Shlib)))
 			}
@@ -2583,7 +2712,11 @@ func (b *Builder) linkSharedActionID(a *Action) cache.ActionID {
 	// Files named on command line are special.
 	for _, a1 := range a.Deps[0].Deps {
 		p1 := a1.Package
-		fmt.Fprintf(h, "top %s=%s\n", p1.ImportPath, buildObjectID(b.buildID(a1.built)))
+		id := a1.buildID
+		if id == "" {
+			id = b.buildID(b.ensureBuiltFile(a1))
+		}
+		fmt.Fprintf(h, "top %s=%s\n", p1.ImportPath, buildObjectID(id))
 	}
 
 	return h.Sum()
@@ -2710,7 +2843,7 @@ func BuildInstallFunc(b *Builder, ctx context.Context, a *Action) (err error) {
 		defer b.cleanup(a1)
 	}
 
-	if err := sh.moveOrCopyFile(a.Target, a1.built, perm, false); err != nil {
+	if err := sh.moveOrCopyFile(a.Target, b.ensureBuiltFile(a1), perm, false); err != nil {
 		return err
 	}
 

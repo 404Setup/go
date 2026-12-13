@@ -15,12 +15,23 @@ func lower(f *ssa.Func) {
 	applyRewrite(f, f.Config.LowerBlock, f.Config.LowerValue, ssa.RemoveDeadValues)
 }
 
+func lowerChanged(f *ssa.Func) bool {
+	return applyRewriteChanged(f, f.Config.LowerBlock, f.Config.LowerValue, ssa.RemoveDeadValues)
+}
+
 // lateLower applies those rules that need to be run after the general lower rules.
 func lateLower(f *ssa.Func) {
 	// repeat rewrites until we find no more rewrites
 	if f.Config.LateLowerValue != nil {
 		applyRewrite(f, f.Config.LateLowerBlock, f.Config.LateLowerValue, ssa.RemoveDeadValues)
 	}
+}
+
+func lateLowerChanged(f *ssa.Func) bool {
+	if f.Config.LateLowerValue != nil {
+		return applyRewriteChanged(f, f.Config.LateLowerBlock, f.Config.LateLowerValue, ssa.RemoveDeadValues)
+	}
+	return false
 }
 
 // checkLower checks for unlowered opcodes and fails if we find one.

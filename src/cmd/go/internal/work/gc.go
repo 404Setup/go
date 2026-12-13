@@ -203,14 +203,23 @@ func (gcToolchain) gc(b *Builder, a *Action, export string, importcfg, embedcfg 
 	}
 	if !earlyExport {
 		defer release()
-		output, err = sh.runOut(base.Cwd(), cfgChangedEnv, args...)
+		if b.useCompileWorker() {
+			output, err = b.runCompileWorker(sh, base.Cwd(), cfgChangedEnv, str.StringList(args...))
+		} else {
+			output, err = sh.runOut(base.Cwd(), cfgChangedEnv, args...)
+		}
 		return ofile, output, nil, err
 	}
 	done := func() {
 		ep.close()
 		release()
 	}
-	sc, err := sh.startOut(base.Cwd(), cfgChangedEnv, done, args...)
+	var sc *shellCmd
+	if b.useCompileWorker() {
+		sc, err = b.startCompileWorker(sh, base.Cwd(), cfgChangedEnv, done, str.StringList(args...))
+	} else {
+		sc, err = sh.startOut(base.Cwd(), cfgChangedEnv, done, args...)
+	}
 	if err != nil || sc == nil {
 		done()
 		return ofile, nil, nil, err
@@ -228,48 +237,25 @@ func (gcToolchain) gc(b *Builder, a *Action, export string, importcfg, embedcfg 
 // compilerConcurrency returns the compiler concurrency level for a package compilation.
 // The returned function must be called after the compile finishes.
 func compilerConcurrency() (int, func()) {
-	// Decide how many concurrent backend compilations to allow.
-	//
-	// If we allow too many, in theory we might end up with p concurrent processes,
-	// each with c concurrent backend compiles, all fighting over the same resources.
-	// However, in practice, that seems not to happen too much.
-	// Most build graphs are surprisingly serial, so p==1 for much of the build.
-	// Furthermore, concurrent backend compilation is only enabled for a part
-	// of the overall compiler execution, so c==1 for much of the build.
-	// So don't worry too much about that interaction for now.
-	//
-	// But to keep things reasonable, we maintain a cap on the total number of
-	// concurrent backend compiles. (If we gave each compile action the full GOMAXPROCS, we could
-	// potentially have GOMAXPROCS^2 running compile goroutines) In the past, we'd limit
-	// the number of concurrent backend compiles per process to 4, which would result in a worst-case number
-	// of backend compiles of 4*cfg.BuildP. Because some compile processes benefit from having
-	// a larger number of compiles, especially when the compile action is the only
-	// action running, we'll allow the max value to be larger, but ensure that the
-	// total number of backend compiles never exceeds that previous worst-case number.
-	// This is implemented using a pool of tokens that are given out. We'll set aside enough
-	// tokens to make sure we don't run out, and then give half of the remaining tokens (up to
-	// GOMAXPROCS) to each compile action that requests it.
-	//
-	// As a user, to limit parallelism, set GOMAXPROCS below numCPU; this may be useful
-	// on a low-memory builder, or if a deterministic build order is required.
 	if cfg.BuildP == 1 {
 		// No process parallelism, do not cap compiler parallelism.
 		return maxCompilerConcurrency, func() {}
 	}
 
-	// Cap compiler parallelism using the pool.
+	// Cap compiler parallelism using the pool to avoid oversubscribing CPUs
+	// when multiple packages compile concurrently.
 	tokensMu.Lock()
 	defer tokensMu.Unlock()
 	concurrentProcesses++
-	// Set aside tokens so that we don't run out if we were running cfg.BuildP concurrent compiles.
-	// We'll set aside one token for each of the action goroutines that aren't currently running a compile.
 	setAside := (cfg.BuildP - concurrentProcesses) * minTokens
 	availableTokens := tokens - setAside
-	// Grab half the remaining tokens: but with a floor of at least minTokens token, and
-	// a ceiling of the max backend concurrency.
-	c := max(min(availableTokens/2, maxCompilerConcurrency), minTokens)
+	var c int
+	if concurrentProcesses == 1 {
+		c = max(min(availableTokens, maxCompilerConcurrency), minTokens)
+	} else {
+		c = max(min(availableTokens/2, maxCompilerConcurrency), minTokens)
+	}
 	tokens -= c
-	// Successfully grabbed the tokens.
 	return c, func() {
 		tokensMu.Lock()
 		defer tokensMu.Unlock()
@@ -291,12 +277,8 @@ var (
 // initCompilerConcurrencyPool sets the number of tokens in the pool. It needs
 // to be run after init, so that it can use the value of cfg.BuildP.
 func initCompilerConcurrencyPool() {
-	// Size the pool to allow 2*maxCompilerConcurrency extra tokens to
-	// be distributed amongst the compile actions in addition to the minimum
-	// of min(4,GOMAXPROCS) tokens for each of the potentially cfg.BuildP
-	// concurrently running compile actions.
-	minTokens = min(4, maxCompilerConcurrency)
-	tokens = 2*maxCompilerConcurrency + minTokens*cfg.BuildP
+	minTokens = 1
+	tokens = maxCompilerConcurrency + minTokens*cfg.BuildP
 	totalTokens = tokens
 }
 
@@ -496,13 +478,24 @@ func asmArgs(a *Action, p *load.Package) []any {
 func (gcToolchain) asm(b *Builder, a *Action, sfiles []string) ([]string, error) {
 	p := a.Package
 	args := asmArgs(a, p)
+	sh := b.Shell(a)
+	useWorker := b.useCompileWorker()
 
 	var ofiles []string
 	for _, sfile := range sfiles {
 		ofile := a.Objdir + strings.TrimSuffix(filepath.Base(sfile), ".s") + ".o"
 		ofiles = append(ofiles, ofile)
 		args1 := append(args, "-o", ofile, fsys.Actual(mkAbs(p.Dir, sfile)))
-		if err := b.Shell(a).run(p.Dir, p.ImportPath, cfgChangedEnv, args1...); err != nil {
+		if useWorker {
+			out, err := b.runCompileWorker(sh, p.Dir, cfgChangedEnv, str.StringList(args1...))
+			desc := p.ImportPath
+			if desc == "" {
+				desc = sh.fmtCmd(p.Dir, "%s", strings.Join(str.StringList(args1...), " "))
+			}
+			if err := sh.reportCmd(desc, p.Dir, out, err); err != nil {
+				return nil, err
+			}
+		} else if err := sh.run(p.Dir, p.ImportPath, cfgChangedEnv, args1...); err != nil {
 			return nil, err
 		}
 	}
@@ -529,6 +522,14 @@ func (gcToolchain) symabis(b *Builder, a *Action, sfiles []string) (string, erro
 			return err
 		}
 
+		if b.useCompileWorker() {
+			out, err := b.runCompileWorker(sh, p.Dir, cfgChangedEnv, str.StringList(args...))
+			desc := p.ImportPath
+			if desc == "" {
+				desc = sh.fmtCmd(p.Dir, "%s", strings.Join(str.StringList(args...), " "))
+			}
+			return sh.reportCmd(desc, p.Dir, out, err)
+		}
 		return sh.run(p.Dir, p.ImportPath, cfgChangedEnv, args...)
 	}
 

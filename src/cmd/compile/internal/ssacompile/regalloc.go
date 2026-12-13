@@ -121,7 +121,11 @@ const (
 // regalloc performs register allocation on f. It sets f.RegAlloc
 // to the resulting allocation.
 func regalloc(f *ssa.Func) {
-	var s regAllocState
+	s, ok := f.Cache.RegallocScratch.(*regAllocState)
+	if !ok || s == nil {
+		s = &regAllocState{}
+		f.Cache.RegallocScratch = s
+	}
 	s.init(f)
 	s.regalloc(f)
 	s.close()
@@ -285,6 +289,34 @@ type regAllocState struct {
 	// Index of the instruction we're currently working on.
 	// Index is expressed in terms of the pre-regalloc b.Values list.
 	curIdx int
+
+	regsArr       [80]regState
+	blockOrderArr [4]int32
+	nextCallArr   [64]int32
+
+	blockOrderBuf []int32
+	regsBuf       []regState
+	endRegsBuf    [][]endReg
+	startRegsBuf  [][]startReg
+	spillLiveBuf  [][]ssa.ID
+	liveBuf       [][]liveInfo
+	desiredBuf    []desiredState
+
+	oldSchedBuf      []*ssa.Value
+	phisBuf          []*ssa.Value
+	phiRegsBuf       []ssaop.Register
+	argsBuf          []*ssa.Value
+	dinfoBuf         []dentry
+	desiredLocal     desiredState
+	desiredSecondReg map[ssa.ID][4]ssaop.Register
+	edge             edgeState
+	edBuf            []contentRecord
+}
+
+// dentry records desired registers for inputs & outputs for an instruction in a block.
+type dentry struct {
+	out [4]ssaop.Register    // desired output registers
+	in  [3][4]ssaop.Register // desired input registers (for inputs 0,1, and 2)
 }
 
 type endReg struct {
@@ -468,6 +500,9 @@ func (s *regAllocState) allocReg(mask ssaop.RegMask, v *ssa.Value) ssaop.Registe
 // makeSpill returns a Value which represents the spilled value of v.
 // b is the block in which the spill is used.
 func (s *regAllocState) makeSpill(v *ssa.Value, b *ssa.Block) *ssa.Value {
+	if s.sdom == nil {
+		s.sdom = s.f.Sdom()
+	}
 	vi := &s.values[v.ID]
 	if vi.Spill != nil {
 		// Final block not known - keep track of subtree where restores reside.
@@ -637,94 +672,144 @@ func (s *regAllocState) init(f *ssa.Func) {
 	} else {
 		s.numRegs = ssaop.Register(nr)
 	}
-	// Locate SP, SB, and g registers.
-	s.SPReg = noRegister
-	s.SBReg = noRegister
-	s.GReg = noRegister
-	s.ZeroIntReg = noRegister
-	for r := ssaop.Register(0); r < s.numRegs; r++ {
-		switch s.registers[r].String() {
-		case "SP":
-			s.SPReg = r
-		case "SB":
-			s.SBReg = r
-		case "g":
-			s.GReg = r
-		case "ZERO": // TODO: arch-specific?
-			s.ZeroIntReg = r
-		}
-	}
-	// Make sure we found all required registers.
-	switch noRegister {
-	case s.SPReg:
-		s.f.Fatalf("no SP register found")
-	case s.SBReg:
-		s.f.Fatalf("no SB register found")
-	case s.GReg:
-		if f.Config.HasGReg {
-			s.f.Fatalf("no g register found")
-		}
-	}
+	s.sp = 0
+	s.sb = 0
+	s.nospill = ssaop.RegMask{}
+	s.used = ssaop.RegMask{}
+	s.usedSinceBlockStart = ssaop.RegMask{}
+	s.tmpused = ssaop.RegMask{}
+	s.curBlock = nil
+	s.sdom = nil
+	s.loopnest = nil
+	s.startRegsMask = ssaop.RegMask{}
+	s.doClobber = false
+	s.curIdx = 0
+	s.endRegs = nil
+	s.startRegs = nil
+	s.spillLive = nil
+	s.live = nil
+	s.desired = nil
 
-	// Figure out which registers we're allowed to use.
-	s.allocatable = s.f.Config.GpRegMask.Union(s.f.Config.FpRegMask).Union(s.f.Config.SpecialRegMask).Union(s.f.Config.SimdRegMask).Union(s.f.Config.SimdMaskReg)
-	s.allocatable = s.allocatable.RemoveReg(s.SPReg)
-	s.allocatable = s.allocatable.RemoveReg(s.SBReg)
-	if s.f.Config.HasGReg {
-		s.allocatable = s.allocatable.RemoveReg(s.GReg)
-	}
-	if s.ZeroIntReg != noRegister {
-		s.allocatable = s.allocatable.RemoveReg(s.ZeroIntReg)
-	}
-	if buildcfg.FramePointerEnabled && s.f.Config.FPReg >= 0 {
-		s.allocatable = s.allocatable.RemoveReg(ssaop.Register(s.f.Config.FPReg))
-	}
-	if s.f.Config.LinkReg != -1 {
-		if isLeaf(f) {
-			// Leaf functions don't save/restore the link register.
-			s.allocatable = s.allocatable.RemoveReg(ssaop.Register(s.f.Config.LinkReg))
+	if f.Config.HasCachedRegs {
+		s.SPReg = f.Config.SPReg
+		s.SBReg = f.Config.SBReg
+		s.GReg = f.Config.GReg
+		s.ZeroIntReg = f.Config.ZeroIntReg
+		if f.Config.LinkReg != -1 && isLeaf(f) {
+			s.allocatable = f.Config.BaseAllocatableNoLink
+		} else {
+			s.allocatable = f.Config.BaseAllocatable
 		}
-	}
-	if s.f.Config.Ctxt.Flag_dynlink {
-		switch s.f.Config.Arch {
-		case "386":
-			// nothing to do.
-			// Note that for Flag_shared (position independent code)
-			// we do need to be careful, but that carefulness is hidden
-			// in the rewrite rules so we always have a free register
-			// available for global load/stores. See _gen/386.rules (search for Flag_shared).
-		case "amd64":
-			s.allocatable = s.allocatable.RemoveReg(15) // R15
-		case "arm":
-			s.allocatable = s.allocatable.RemoveReg(9) // R9
-		case "arm64":
-			// nothing to do
-		case "loong64": // R2 (aka TP) already reserved.
-			// nothing to do
-		case "ppc64", "ppc64le": // R2 already reserved.
-			// nothing to do
-		case "riscv64": // X3 (aka GP) and X4 (aka TP) already reserved.
-			// nothing to do
-		case "s390x":
-			s.allocatable = s.allocatable.RemoveReg(11) // R11
-		default:
-			s.f.Fe.Fatalf(src.NoXPos, "arch %s not implemented", s.f.Config.Arch)
+	} else {
+		// Locate SP, SB, and g registers.
+		s.SPReg = noRegister
+		s.SBReg = noRegister
+		s.GReg = noRegister
+		s.ZeroIntReg = noRegister
+		for r := ssaop.Register(0); r < s.numRegs; r++ {
+			switch s.registers[r].String() {
+			case "SP":
+				s.SPReg = r
+			case "SB":
+				s.SBReg = r
+			case "g":
+				s.GReg = r
+			case "ZERO": // TODO: arch-specific?
+				s.ZeroIntReg = r
+			}
+		}
+		// Make sure we found all required registers.
+		switch noRegister {
+		case s.SPReg:
+			s.f.Fatalf("no SP register found")
+		case s.SBReg:
+			s.f.Fatalf("no SB register found")
+		case s.GReg:
+			if f.Config.HasGReg {
+				s.f.Fatalf("no g register found")
+			}
+		}
+
+		// Figure out which registers we're allowed to use.
+		s.allocatable = s.f.Config.GpRegMask.Union(s.f.Config.FpRegMask).Union(s.f.Config.SpecialRegMask).Union(s.f.Config.SimdRegMask).Union(s.f.Config.SimdMaskReg)
+		s.allocatable = s.allocatable.RemoveReg(s.SPReg)
+		s.allocatable = s.allocatable.RemoveReg(s.SBReg)
+		if s.f.Config.HasGReg {
+			s.allocatable = s.allocatable.RemoveReg(s.GReg)
+		}
+		if s.ZeroIntReg != noRegister {
+			s.allocatable = s.allocatable.RemoveReg(s.ZeroIntReg)
+		}
+		if buildcfg.FramePointerEnabled && s.f.Config.FPReg >= 0 {
+			s.allocatable = s.allocatable.RemoveReg(ssaop.Register(s.f.Config.FPReg))
+		}
+		if s.f.Config.LinkReg != -1 {
+			if isLeaf(f) {
+				// Leaf functions don't save/restore the link register.
+				s.allocatable = s.allocatable.RemoveReg(ssaop.Register(s.f.Config.LinkReg))
+			}
+		}
+		if s.f.Config.Ctxt.Flag_dynlink {
+			switch s.f.Config.Arch {
+			case "386":
+				// nothing to do.
+				// Note that for Flag_shared (position independent code)
+				// we do need to be careful, but that carefulness is hidden
+				// in the rewrite rules so we always have a free register
+				// available for global load/stores. See _gen/386.rules (search for Flag_shared).
+			case "amd64":
+				s.allocatable = s.allocatable.RemoveReg(15) // R15
+			case "arm":
+				s.allocatable = s.allocatable.RemoveReg(9) // R9
+			case "arm64":
+				// nothing to do
+			case "loong64": // R2 (aka TP) already reserved.
+				// nothing to do
+			case "ppc64", "ppc64le": // R2 already reserved.
+				// nothing to do
+			case "riscv64": // X3 (aka GP) and X4 (aka TP) already reserved.
+				// nothing to do
+			case "s390x":
+				s.allocatable = s.allocatable.RemoveReg(11) // R11
+			default:
+				s.f.Fe.Fatalf(src.NoXPos, "arch %s not implemented", s.f.Config.Arch)
+			}
 		}
 	}
 
 	// Linear scan register allocation can be influenced by the order in which blocks appear.
 	// Decouple the register allocation order from the generated block order.
 	// This also creates an opportunity for experiments to find a better order.
-	s.visitOrder = layoutRegallocOrder(f)
+	nb := f.NumBlocks()
+	if len(f.Blocks) == 1 {
+		s.visitOrder = f.Blocks
+	} else {
+		s.visitOrder = layoutRegallocOrder(f)
+	}
 
 	// Compute block order. This array allows us to distinguish forward edges
 	// from backward edges and compute how far they go.
-	s.blockOrder = make([]int32, f.NumBlocks())
+	if nb <= len(s.blockOrderArr) {
+		s.blockOrder = s.blockOrderArr[:nb]
+	} else {
+		if cap(s.blockOrderBuf) < nb {
+			s.blockOrderBuf = make([]int32, nb)
+		}
+		s.blockOrder = s.blockOrderBuf[:nb]
+	}
 	for i, b := range s.visitOrder {
 		s.blockOrder[b.ID] = int32(i)
 	}
 
-	s.regs = make([]regState, s.numRegs)
+	if int(s.numRegs) <= len(s.regsArr) {
+		s.regs = s.regsArr[:s.numRegs]
+	} else {
+		if cap(s.regsBuf) < int(s.numRegs) {
+			s.regsBuf = make([]regState, s.numRegs)
+		}
+		s.regs = s.regsBuf[:s.numRegs]
+	}
+	s.nextCall = s.nextCallArr[:0]
 	nv := f.NumValues()
 	if cap(s.f.Cache.RegallocValues) >= nv {
 		s.f.Cache.RegallocValues = s.f.Cache.RegallocValues[:nv]
@@ -746,10 +831,21 @@ func (s *regAllocState) init(f *ssa.Func) {
 	}
 	s.computeLive()
 
-	s.endRegs = make([][]endReg, f.NumBlocks())
-	s.startRegs = make([][]startReg, f.NumBlocks())
-	s.spillLive = make([][]ssa.ID, f.NumBlocks())
-	s.sdom = f.Sdom()
+	if len(f.Blocks) > 1 || len(f.Entry.Succs) > 0 {
+		if cap(s.endRegsBuf) < nb {
+			s.endRegsBuf = make([][]endReg, nb)
+		}
+		s.endRegs = s.endRegsBuf[:nb]
+		if cap(s.startRegsBuf) < nb {
+			s.startRegsBuf = make([][]startReg, nb)
+		}
+		s.startRegs = s.startRegsBuf[:nb]
+		if cap(s.spillLiveBuf) < nb {
+			s.spillLiveBuf = make([][]ssa.ID, nb)
+		}
+		s.spillLive = s.spillLiveBuf[:nb]
+		s.sdom = f.Sdom()
+	}
 
 	// wasm: Mark instructions that can be optimized to have their values only on the WebAssembly stack.
 	if f.Config.Ctxt.Arch.Arch.InFamily(sys.Wasm) {
@@ -797,6 +893,25 @@ func (s *regAllocState) init(f *ssa.Func) {
 
 func (s *regAllocState) close() {
 	s.f.Cache.FreeValueSlice(s.orig)
+	s.orig = nil
+	clear(s.regs)
+	clear(s.endRegs)
+	clear(s.startRegs)
+	clear(s.spillLive)
+	clear(s.live)
+	clear(s.desired)
+	s.endRegs = nil
+	s.startRegs = nil
+	s.spillLive = nil
+	s.live = nil
+	s.desired = nil
+	s.f = nil
+	s.sdom = nil
+	s.registers = nil
+	s.values = nil
+	s.curBlock = nil
+	s.loopnest = nil
+	s.visitOrder = nil
 }
 
 // Adds a use record for id at distance dist from the start of the block.
@@ -954,22 +1069,21 @@ var tmpVal ssa.Value
 
 func (s *regAllocState) regalloc(f *ssa.Func) {
 	regValLiveSet := f.NewSparseSet(f.NumValues()) // set of values that may be live in register
-	defer f.RetSparseSet(regValLiveSet)
-	var oldSched []*ssa.Value
-	var phis []*ssa.Value
-	var phiRegs []ssaop.Register
-	var args []*ssa.Value
+	oldSched := s.oldSchedBuf[:0]
+	phis := s.phisBuf[:0]
+	phiRegs := s.phiRegsBuf[:0]
+	args := s.argsBuf[:0]
 
 	// Data structure used for computing desired registers.
-	var desired desiredState
-	desiredSecondReg := map[ssa.ID][4]ssaop.Register{} // desired register allocation for 2nd part of a tuple
-
-	// Desired registers for inputs & outputs for each instruction in the block.
-	type dentry struct {
-		out [4]ssaop.Register    // desired output registers
-		in  [3][4]ssaop.Register // desired input registers (for inputs 0,1, and 2)
+	desired := s.desiredLocal
+	desired.entries = desired.entries[:0]
+	desired.avoid = ssaop.RegMask{}
+	desiredSecondReg := s.desiredSecondReg // lazily allocated for 2nd part of a tuple
+	if len(desiredSecondReg) > 0 {
+		clear(desiredSecondReg)
 	}
-	var dinfo []dentry
+
+	dinfo := s.dinfoBuf[:0]
 
 	if f.Entry != f.Blocks[0] {
 		f.Fatalf("entry block must be first")
@@ -982,7 +1096,9 @@ func (s *regAllocState) regalloc(f *ssa.Func) {
 		s.curBlock = b
 		s.startRegsMask = ssaop.RegMask{}
 		s.usedSinceBlockStart = ssaop.RegMask{}
-		clear(desiredSecondReg)
+		if len(desiredSecondReg) > 0 {
+			clear(desiredSecondReg)
+		}
 
 		// Initialize regValLiveSet and uses fields for this block.
 		// Walk backwards through the block doing liveness analysis.
@@ -1414,6 +1530,9 @@ func (s *regAllocState) regalloc(f *ssa.Func) {
 			if v.Op == ssaop.OpSelect1 && prefs[0] != noRegister {
 				// Save desired registers of select1 for
 				// use by the tuple generating instruction.
+				if desiredSecondReg == nil {
+					desiredSecondReg = make(map[ssa.ID][4]ssaop.Register, 4)
+				}
 				desiredSecondReg[v.Args[0].ID] = prefs
 			}
 		}
@@ -2079,25 +2198,27 @@ func (s *regAllocState) regalloc(f *ssa.Func) {
 	badloop:
 		;
 
-		// Save end-of-block register state.
-		// First count how many, this cuts allocations in half.
-		k := 0
-		for r := ssaop.Register(0); r < s.numRegs; r++ {
-			v := s.regs[r].v
-			if v == nil {
-				continue
+		if s.endRegs != nil && (len(b.Succs) > 0 || checkEnabled) {
+			// Save end-of-block register state.
+			// First count how many, this cuts allocations in half.
+			k := 0
+			for r := ssaop.Register(0); r < s.numRegs; r++ {
+				v := s.regs[r].v
+				if v == nil {
+					continue
+				}
+				k++
 			}
-			k++
-		}
-		regList := make([]endReg, 0, k)
-		for r := ssaop.Register(0); r < s.numRegs; r++ {
-			v := s.regs[r].v
-			if v == nil {
-				continue
+			regList := make([]endReg, 0, k)
+			for r := ssaop.Register(0); r < s.numRegs; r++ {
+				v := s.regs[r].v
+				if v == nil {
+					continue
+				}
+				regList = append(regList, endReg{r, v, s.regs[r].c})
 			}
-			regList = append(regList, endReg{r, v, s.regs[r].c})
+			s.endRegs[b.ID] = regList
 		}
-		s.endRegs[b.ID] = regList
 
 		if checkEnabled {
 			regValLiveSet.Clear()
@@ -2162,15 +2283,17 @@ func (s *regAllocState) regalloc(f *ssa.Func) {
 		//
 		// This must be done before placing spills, which will look at
 		// startRegs to decide if a block is a valid block for a spill.
-		if c := countRegs(s.startRegsMask); c != len(s.startRegs[b.ID]) {
-			regs := make([]startReg, 0, c)
-			for _, sr := range s.startRegs[b.ID] {
-				if !s.startRegsMask.HasReg(sr.r) {
-					continue
+		if s.startRegs != nil {
+			if c := countRegs(s.startRegsMask); c != len(s.startRegs[b.ID]) {
+				regs := make([]startReg, 0, c)
+				for _, sr := range s.startRegs[b.ID] {
+					if !s.startRegsMask.HasReg(sr.r) {
+						continue
+					}
+					regs = append(regs, sr)
 				}
-				regs = append(regs, sr)
+				s.startRegs[b.ID] = regs
 			}
-			s.startRegs[b.ID] = regs
 		}
 	}
 
@@ -2218,6 +2341,22 @@ func (s *regAllocState) regalloc(f *ssa.Func) {
 		}
 		b.Values = b.Values[:i]
 	}
+
+	clear(oldSched)
+	s.oldSchedBuf = oldSched[:0]
+	clear(phis)
+	s.phisBuf = phis[:0]
+	s.phiRegsBuf = phiRegs[:0]
+	clear(args)
+	s.argsBuf = args[:0]
+	s.dinfoBuf = dinfo[:0]
+	desired.entries = desired.entries[:0]
+	s.desiredLocal = desired
+	if len(desiredSecondReg) > 0 {
+		clear(desiredSecondReg)
+	}
+	s.desiredSecondReg = desiredSecondReg
+	f.RetSparseSet(regValLiveSet)
 }
 
 func (s *regAllocState) placeSpills() {
@@ -2227,10 +2366,10 @@ func (s *regAllocState) placeSpills() {
 
 	// Start maps block IDs to the list of spills
 	// that go at the start of the block (but after any phis).
-	start := map[ssa.ID][]*ssa.Value{}
+	var start map[ssa.ID][]*ssa.Value
 	// After maps value IDs to the list of spills
 	// that go immediately after that value ID.
-	after := map[ssa.ID][]*ssa.Value{}
+	var after map[ssa.ID][]*ssa.Value
 
 	for i := range s.values {
 		vi := s.values[i]
@@ -2316,11 +2455,21 @@ func (s *regAllocState) placeSpills() {
 		spill.AddArg(bestArg)
 		if best == v.Block && !mustBeFirst(v.Op) {
 			// Place immediately after v.
+			if after == nil {
+				after = map[ssa.ID][]*ssa.Value{}
+			}
 			after[v.ID] = append(after[v.ID], spill)
 		} else {
 			// Place at the start of best block.
+			if start == nil {
+				start = map[ssa.ID][]*ssa.Value{}
+			}
 			start[best.ID] = append(start[best.ID], spill)
 		}
+	}
+
+	if len(start) == 0 && len(after) == 0 {
+		return
 	}
 
 	// Insert spill instructions into the block schedules.
@@ -2345,16 +2494,31 @@ func (s *regAllocState) placeSpills() {
 
 // shuffle fixes up all the merge edges (those going into blocks of indegree > 1).
 func (s *regAllocState) shuffle(stacklive [][]ssa.ID) {
-	var e edgeState
+	if len(s.f.Blocks) <= 1 && (len(s.f.Blocks) == 0 || len(s.f.Entry.Preds) == 0) {
+		return
+	}
+	e := &s.edge
 	e.s = s
-	e.cache = map[ssa.ID][]*ssa.Value{}
-	e.contents = map[ssa.Location]contentRecord{}
+	if e.cache == nil {
+		e.cache = make(map[ssa.ID][]*ssa.Value, 32)
+	} else {
+		clear(e.cache)
+	}
+	if e.contents == nil {
+		e.contents = make(map[ssa.Location]contentRecord, 32)
+	} else {
+		clear(e.contents)
+	}
 	if s.f.Pass.Debug > ssa.RegDebug {
 		fmt.Printf("shuffle %s\n", s.f.Name)
 		fmt.Println(s.f.String())
 	}
 
-	e.exposedDownward = make(map[*ssa.Value]contentRecord)
+	if e.exposedDownward == nil {
+		e.exposedDownward = make(map[*ssa.Value]contentRecord, 32)
+	} else {
+		clear(e.exposedDownward)
+	}
 	for _, b := range s.visitOrder {
 		switch len(b.Preds) {
 		case 0:
@@ -2379,17 +2543,34 @@ func (s *regAllocState) shuffle(stacklive [][]ssa.ID) {
 		}
 	}
 
-	ed := make([]contentRecord, 0, len(e.exposedDownward))
-	for _, f := range e.exposedDownward {
-		ed = append(ed, f)
-	}
-	// for repeatable builds
-	// TODO(dmo): we can probably avoid this, visit order is consistent
-	slices.SortFunc(ed, func(a, b contentRecord) int {
-		return cmp.Or(cmp.Compare(a.vid, b.vid), cmp.Compare(a.c.ID, b.c.ID))
-	})
+	if len(e.exposedDownward) > 0 {
+		ed := s.edBuf[:0]
+		if cap(ed) < len(e.exposedDownward) {
+			ed = make([]contentRecord, 0, len(e.exposedDownward))
+		}
+		for _, rec := range e.exposedDownward {
+			ed = append(ed, rec)
+		}
+		// for repeatable builds
+		// TODO(dmo): we can probably avoid this, visit order is consistent
+		slices.SortFunc(ed, func(a, b contentRecord) int {
+			return cmp.Or(cmp.Compare(a.vid, b.vid), cmp.Compare(a.c.ID, b.c.ID))
+		})
 
-	e.reestablishSSA(ed)
+		e.reestablishSSA(ed)
+		clear(ed)
+		s.edBuf = ed[:0]
+	}
+
+	clear(e.cache)
+	clear(e.contents)
+	clear(e.exposedDownward)
+	clear(e.destinations)
+	e.destinations = e.destinations[:0]
+	clear(e.extra)
+	e.extra = e.extra[:0]
+	e.p = nil
+	e.b = nil
 
 	if s.f.Pass.Debug > ssa.RegDebug {
 		fmt.Printf("post shuffle %s\n", s.f.Name)
@@ -3257,8 +3438,15 @@ func (s *regAllocState) computeLive() {
 		return
 	}
 	po := f.Postorder()
-	s.live = make([][]liveInfo, f.NumBlocks())
-	s.desired = make([]desiredState, f.NumBlocks())
+	nb := f.NumBlocks()
+	if cap(s.liveBuf) < nb {
+		s.liveBuf = make([][]liveInfo, nb)
+	}
+	s.live = s.liveBuf[:nb]
+	if cap(s.desiredBuf) < nb {
+		s.desiredBuf = make([]desiredState, nb)
+	}
+	s.desired = s.desiredBuf[:nb]
 	s.loopnest = f.Loopnest()
 
 	rematIDs := make([]ssa.ID, 0, 64)

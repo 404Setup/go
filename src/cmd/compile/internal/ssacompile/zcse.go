@@ -16,6 +16,10 @@ import (
 // nothing is deleted. A subsequent deadcode pass is required to actually
 // remove duplicate expressions.
 func zcse(f *ssa.Func) {
+	zcseChanged(f)
+}
+
+func zcseChanged(f *ssa.Func) bool {
 	vals := make(map[vkey]*ssa.Value)
 
 	for _, b := range f.Blocks {
@@ -43,18 +47,21 @@ func zcse(f *ssa.Func) {
 		}
 	}
 
+	changed := false
 	for _, b := range f.Blocks {
 		for _, v := range b.Values {
 			for i, a := range v.Args {
 				if ssaop.OpcodeTable[a.Op].ArgLen == 0 && ssaop.OpcodeTable[a.Op].EarlyOk {
 					key := vkey{a.Op, keyFor(a), a.Aux, a.Type}
-					if rv, ok := vals[key]; ok {
+					if rv, ok := vals[key]; ok && rv != a {
 						v.SetArg(i, rv)
+						changed = true
 					}
 				}
 			}
 		}
 	}
+	return changed
 }
 
 // vkey is a type used to uniquely identify a zero arg value.

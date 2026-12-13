@@ -14,7 +14,43 @@ import (
 
 // KnownBits does constant folding across bitfields
 func KnownBits(f *Func) {
-	kb := &knownBitsState{
+	if len(f.Blocks) <= 1 && f.NumValues() <= 6 && f.Pass.Debug == 0 {
+		return
+	}
+	if f.Pass.Debug == 0 && !f.HTMLWriter.Enabled() {
+		hasBitWork := false
+		for _, b := range f.Blocks {
+			for _, v := range b.Values {
+				if v.Uses == 0 {
+					continue
+				}
+				switch v.Op {
+				case ssaop.OpAnd64, ssaop.OpAnd32, ssaop.OpAnd16, ssaop.OpAnd8, ssaop.OpAndB,
+					ssaop.OpOr64, ssaop.OpOr32, ssaop.OpOr16, ssaop.OpOr8, ssaop.OpOrB,
+					ssaop.OpXor64, ssaop.OpXor32, ssaop.OpXor16, ssaop.OpXor8,
+					ssaop.OpCom64, ssaop.OpCom32, ssaop.OpCom16, ssaop.OpCom8, ssaop.OpNot,
+					ssaop.OpPhi, ssaop.OpCopy, ssaop.OpCvtBoolToUint8,
+					ssaop.OpEq64, ssaop.OpEq32, ssaop.OpEq16, ssaop.OpEq8, ssaop.OpEqB,
+					ssaop.OpNeq64, ssaop.OpNeq32, ssaop.OpNeq16, ssaop.OpNeq8, ssaop.OpNeqB,
+					ssaop.OpZeroExt8to16, ssaop.OpZeroExt8to32, ssaop.OpZeroExt8to64, ssaop.OpZeroExt16to32, ssaop.OpZeroExt16to64, ssaop.OpZeroExt32to64,
+					ssaop.OpLsh8x8, ssaop.OpLsh16x8, ssaop.OpLsh32x8, ssaop.OpLsh64x8,
+					ssaop.OpRsh8Ux8, ssaop.OpRsh16Ux8, ssaop.OpRsh32Ux8, ssaop.OpRsh64Ux8,
+					ssaop.OpRsh8x8, ssaop.OpRsh16x8, ssaop.OpRsh32x8, ssaop.OpRsh64x8:
+					hasBitWork = true
+				}
+				if hasBitWork {
+					break
+				}
+			}
+			if hasBitWork {
+				break
+			}
+		}
+		if !hasBitWork {
+			return
+		}
+	}
+	kb := knownBitsState{
 		entries:         f.Cache.AllocKnownBitsEntriesSlice(f.NumValues()),
 		seenValues:      f.Cache.AllocBitset(f.NumValues()),
 		reachableBlocks: f.Cache.AllocBitset(f.NumBlocks()),
@@ -75,12 +111,14 @@ func KnownBits(f *Func) {
 			v.CopyOf(c)
 		}
 	}
-	f.HTMLWriter.DebugInfo(func(v *Value) string {
-		if kb.entries[v.ID].known == 0 {
-			return ""
-		}
-		return kb.entries[v.ID].String()
-	})
+	if f.HTMLWriter.Enabled() {
+		f.HTMLWriter.DebugInfo(func(v *Value) string {
+			if kb.entries[v.ID].known == 0 {
+				return ""
+			}
+			return kb.entries[v.ID].String()
+		})
+	}
 }
 
 // allPossibleValues iterates over all values that could exist.

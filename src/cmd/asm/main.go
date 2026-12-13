@@ -6,11 +6,15 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"internal/buildcfg"
+	"io"
 	"log"
 	"os"
+	"runtime/debug"
 
 	"cmd/asm/internal/arch"
 	"cmd/asm/internal/asm"
@@ -23,12 +27,122 @@ import (
 	"cmd/internal/telemetry/counter"
 )
 
+type workerReq struct {
+	Dir  string   `json:"d"`
+	Args []string `json:"a"`
+}
+
+type workerResp struct {
+	ExitCode int    `json:"e"`
+	Output   []byte `json:"o,omitempty"`
+}
+
 func main() {
+	if os.Getenv("GOGC") == "" && os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetGCPercent(-1)
+		debug.SetMemoryLimit(256 << 20)
+	}
 	log.SetFlags(0)
 	log.SetPrefix("asm: ")
 	counter.Open()
 
 	buildcfg.Check()
+	if len(os.Args) == 2 && os.Args[1] == "-worker" {
+		runWorker()
+		return
+	}
+	assemble()
+}
+
+func runWorker() {
+	flags.WorkerMode = true
+	origArg0 := os.Args[0]
+	ipcIn := os.Stdin
+	ipcOut := os.Stdout
+
+	br := bufio.NewReader(ipcIn)
+	bw := bufio.NewWriter(ipcOut)
+
+	for {
+		line, err := br.ReadBytes('\n')
+		if err != nil && len(line) == 0 {
+			if err == io.EOF {
+				return
+			}
+			os.Exit(1)
+		}
+
+		var req workerReq
+		if uerr := json.Unmarshal(line, &req); uerr != nil {
+			resp, _ := json.Marshal(workerResp{ExitCode: 2, Output: []byte(uerr.Error() + "\n")})
+			bw.Write(resp)
+			bw.WriteByte('\n')
+			bw.Flush()
+			continue
+		}
+
+		pr, pw, perr := os.Pipe()
+		if perr != nil {
+			os.Exit(1)
+		}
+		var outBuf bytes.Buffer
+		doneCh := make(chan struct{})
+		go func() {
+			_, _ = io.Copy(&outBuf, pr)
+			_ = pr.Close()
+			close(doneCh)
+		}()
+
+		os.Stdout = pw
+		os.Stderr = pw
+		log.SetOutput(pw)
+
+		flag.CommandLine = flag.NewFlagSet(origArg0, flag.ContinueOnError)
+		flag.CommandLine.SetOutput(pw)
+		flags.Reset()
+
+		if req.Dir != "" {
+			_ = os.Chdir(req.Dir)
+		}
+		os.Args = make([]string, 1+len(req.Args))
+		os.Args[0] = origArg0
+		copy(os.Args[1:], req.Args)
+
+		code := runAssembleOnce()
+
+		os.Stdout = ipcOut
+		os.Stderr = ipcOut
+		log.SetOutput(ipcOut)
+		_ = pw.Close()
+		<-doneCh
+
+		respBytes, merr := json.Marshal(workerResp{ExitCode: code, Output: outBuf.Bytes()})
+		if merr != nil {
+			os.Exit(1)
+		}
+		bw.Write(respBytes)
+		bw.WriteByte('\n')
+		if ferr := bw.Flush(); ferr != nil {
+			os.Exit(1)
+		}
+	}
+}
+
+func runAssembleOnce() (exitCode int) {
+	defer func() {
+		if r := recover(); r != nil {
+			if we, ok := r.(flags.WorkerExit); ok {
+				exitCode = we.Code
+				return
+			}
+			panic(r)
+		}
+	}()
+	assemble()
+	return 0
+}
+
+func assemble() {
 	GOARCH := buildcfg.GOARCH
 
 	flags.Parse()
@@ -37,7 +151,8 @@ func main() {
 
 	architecture := arch.Set(GOARCH, *flags.Shared || *flags.Dynlink)
 	if architecture == nil {
-		log.Fatalf("unrecognized architecture %s", GOARCH)
+		log.Printf("unrecognized architecture %s", GOARCH)
+		flags.Exit(1)
 	}
 	ctxt := obj.Linknew(architecture.LinkArch)
 	ctxt.CompressInstructions = flags.DebugFlags.CompressInstructions != 0
@@ -55,7 +170,7 @@ func main() {
 	switch *flags.Spectre {
 	default:
 		log.Printf("unknown setting -spectre=%s", *flags.Spectre)
-		os.Exit(2)
+		flags.Exit(2)
 	case "":
 		// nothing
 	case "index":
@@ -73,9 +188,19 @@ func main() {
 	// Create object file, write header.
 	buf, err := bio.Create(*flags.OutputFile)
 	if err != nil {
-		log.Fatal(err)
+		log.Print(err)
+		flags.Exit(1)
 	}
-	defer buf.Close()
+	outClosed := false
+	keepOut := false
+	defer func() {
+		if !outClosed {
+			buf.Close()
+		}
+		if !keepOut {
+			os.Remove(*flags.OutputFile)
+		}
+	}()
 
 	if !*flags.SymABIs {
 		buf.WriteString(objabi.HeaderString())
@@ -92,23 +217,12 @@ func main() {
 
 	var ok, diag bool
 	var failedFile string
+	ctxt.DiagFunc = func(format string, args ...any) {
+		diag = true
+		log.Printf(format, args...)
+	}
 	for _, f := range flag.Args() {
-		lexer := lex.NewLexer(f)
-		parser := asm.NewParser(ctxt, architecture, lexer)
-		ctxt.DiagFunc = func(format string, args ...any) {
-			diag = true
-			log.Printf(format, args...)
-		}
-		if *flags.SymABIs {
-			ok = parser.ParseSymABIs(buf)
-		} else {
-			pList := new(obj.Plist)
-			pList.Firstpc, ok = parser.Parse()
-			// reports errors to parser.Errorf
-			if ok {
-				obj.Flushplist(ctxt, pList, nil)
-			}
-		}
+		ok = assembleFile(ctxt, architecture, buf, f)
 		if !ok {
 			failedFile = f
 			break
@@ -125,7 +239,26 @@ func main() {
 			log.Print("assembly failed")
 		}
 		buf.Close()
-		os.Remove(*flags.OutputFile)
-		os.Exit(1)
+		outClosed = true
+		flags.Exit(1)
+		return
 	}
+	keepOut = true
+}
+
+func assembleFile(ctxt *obj.Link, architecture *arch.Arch, buf *bio.Writer, f string) bool {
+	lexer := lex.NewLexer(f)
+	defer lexer.Close()
+	parser := asm.NewParser(ctxt, architecture, lexer)
+	if *flags.SymABIs {
+		return parser.ParseSymABIs(buf)
+	}
+	pList := new(obj.Plist)
+	var ok bool
+	pList.Firstpc, ok = parser.Parse()
+	// reports errors to parser.Errorf
+	if ok {
+		obj.Flushplist(ctxt, pList, nil)
+	}
+	return ok
 }

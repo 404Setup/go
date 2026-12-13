@@ -284,8 +284,13 @@ func ReadPass(filename string) (*Pass, error) {
 	if err != nil {
 		return nil, err
 	}
+	return DecodePass(filename, data)
+}
+
+// DecodePass decodes an analysis pass file from an in-memory byte slice.
+func DecodePass(name string, data []byte) (*Pass, error) {
 	corrupt := func(msg string) (*Pass, error) {
-		return nil, fmt.Errorf("%s: corrupt analysis pass file: %s", filename, msg)
+		return nil, fmt.Errorf("%s: corrupt analysis pass file: %s", name, msg)
 	}
 	rest, ok := bytes.CutPrefix(data, []byte(passMagic))
 	if !ok {

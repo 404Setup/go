@@ -36,35 +36,43 @@ func deadcode(f *ssa.Func) {
 		f.Fatalf("deadcode after regalloc")
 	}
 
-	// Find reachable blocks.
-	reachable := ssa.ReachableBlocks(f)
+	singleBlock := len(f.Blocks) == 1 && len(f.Blocks[0].Succs) == 0
+	var reachable []bool
+	if singleBlock {
+		reachable = f.Cache.AllocBoolSlice(f.NumBlocks())
+		defer f.Cache.FreeBoolSlice(reachable)
+		reachable[f.Blocks[0].ID] = true
+	} else {
+		// Find reachable blocks.
+		reachable = ssa.ReachableBlocks(f)
 
-	// Get rid of edges from dead to live code.
-	for _, b := range f.Blocks {
-		if reachable[b.ID] {
-			continue
-		}
-		for i := 0; i < len(b.Succs); {
-			e := b.Succs[i]
-			if reachable[e.B.ID] {
-				b.RemoveEdge(i)
-			} else {
-				i++
+		// Get rid of edges from dead to live code.
+		for _, b := range f.Blocks {
+			if reachable[b.ID] {
+				continue
+			}
+			for i := 0; i < len(b.Succs); {
+				e := b.Succs[i]
+				if reachable[e.B.ID] {
+					b.RemoveEdge(i)
+				} else {
+					i++
+				}
 			}
 		}
-	}
 
-	// Get rid of dead edges from live code.
-	for _, b := range f.Blocks {
-		if !reachable[b.ID] {
-			continue
+		// Get rid of dead edges from live code.
+		for _, b := range f.Blocks {
+			if !reachable[b.ID] {
+				continue
+			}
+			if b.Kind != block.BlockFirst {
+				continue
+			}
+			b.RemoveEdge(1)
+			b.Kind = block.BlockPlain
+			b.Likely = ssa.BranchUnknown
 		}
-		if b.Kind != block.BlockFirst {
-			continue
-		}
-		b.RemoveEdge(1)
-		b.Kind = block.BlockPlain
-		b.Likely = ssa.BranchUnknown
 	}
 
 	// Splice out any copies introduced during dead block removal.
@@ -72,12 +80,15 @@ func deadcode(f *ssa.Func) {
 
 	// Find live values.
 	live, order := ssa.LiveValues(f, reachable)
-	defer func() { f.Cache.FreeBoolSlice(live) }()
-	defer func() { f.Cache.FreeValueSlice(order) }()
+
+	if singleBlock && len(order) == len(f.Blocks[0].Values) {
+		f.Cache.FreeBoolSlice(live)
+		f.Cache.FreeValueSlice(order)
+		return
+	}
 
 	// Remove dead & duplicate entries from namedValues map.
 	s := f.NewSparseSet(f.NumValues())
-	defer f.RetSparseSet(s)
 	i := 0
 	for _, name := range f.Names {
 		j := 0
@@ -101,11 +112,13 @@ func deadcode(f *ssa.Func) {
 			f.NamedValues[name] = values[:j]
 		}
 	}
+	f.RetSparseSet(s)
 	clear(f.Names[i:])
 	f.Names = f.Names[:i]
 
 	pendingLines := f.CachedLineStarts // Holds statement boundaries that need to be moved to a new value/block
 	pendingLines.Clear()
+	hasPendingLines := false
 
 	// Unlink values and conserve statement boundaries
 	for i, b := range f.Blocks {
@@ -118,27 +131,31 @@ func deadcode(f *ssa.Func) {
 				v.ResetArgs()
 				if v.Pos.IsStmt() == src.PosIsStmt && reachable[b.ID] {
 					pendingLines.Set(v.Pos, int32(i)) // TODO could be more than one pos for a line
+					hasPendingLines = true
 				}
 			}
 		}
 	}
 
-	// Find new homes for lost lines -- require earliest in data flow with same line that is also in same block
-	for i := len(order) - 1; i >= 0; i-- {
-		w := order[i]
-		if j, ok := pendingLines.Get(w.Pos); ok && f.Blocks[j] == w.Block {
-			w.Pos = w.Pos.WithIsStmt()
-			pendingLines.Remove(w.Pos)
+	if hasPendingLines {
+		// Find new homes for lost lines -- require earliest in data flow with same line that is also in same block
+		for i := len(order) - 1; i >= 0; i-- {
+			w := order[i]
+			if j, ok := pendingLines.Get(w.Pos); ok && f.Blocks[j] == w.Block {
+				w.Pos = w.Pos.WithIsStmt()
+				pendingLines.Remove(w.Pos)
+			}
 		}
-	}
 
-	// Any boundary that failed to match a live value can move to a block end
-	pendingLines.ForeachEntry(func(j int32, l uint, bi int32) {
-		b := f.Blocks[bi]
-		if b.Pos.Line() == l && b.Pos.FileIndex() == j {
-			b.Pos = b.Pos.WithIsStmt()
-		}
-	})
+		// Any boundary that failed to match a live value can move to a block end
+		pendingLines.ForeachEntry(func(j int32, l uint, bi int32) {
+			b := f.Blocks[bi]
+			if b.Pos.Line() == l && b.Pos.FileIndex() == j {
+				b.Pos = b.Pos.WithIsStmt()
+			}
+		})
+	}
+	f.Cache.FreeValueSlice(order)
 
 	// Remove dead values from blocks' value list. Return dead
 	// values to the allocator.
@@ -153,6 +170,11 @@ func deadcode(f *ssa.Func) {
 			}
 		}
 		b.TruncateValues(i)
+	}
+	f.Cache.FreeBoolSlice(live)
+
+	if singleBlock {
+		return
 	}
 
 	// Remove unreachable blocks. Return dead blocks to allocator.

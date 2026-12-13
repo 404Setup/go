@@ -13,7 +13,11 @@ import (
 // copyelim removes all uses of OpCopy values from f.
 // A subsequent deadcode pass is needed to actually remove the copies.
 func copyelim(f *ssa.Func) {
-	phielim(f)
+	copyelimChanged(f)
+}
+
+func copyelimChanged(f *ssa.Func) bool {
+	changed := phielimChanged(f)
 
 	// loop of copyelimValue(v) process has been done in phielim() pass.
 	// Update block control values.
@@ -21,6 +25,7 @@ func copyelim(f *ssa.Func) {
 		for i, v := range b.ControlValues() {
 			if v.Op == ssaop.OpCopy {
 				b.ReplaceControl(i, v.Args[0])
+				changed = true
 			}
 		}
 	}
@@ -34,6 +39,7 @@ func copyelim(f *ssa.Func) {
 			}
 		}
 	}
+	return changed
 }
 
 // copySource returns the (non-copy) op which is the
@@ -76,12 +82,15 @@ func copySource(v *ssa.Value) *ssa.Value {
 }
 
 // copyelimValue ensures that no args of v are copies.
-func copyelimValue(v *ssa.Value) {
+func copyelimValue(v *ssa.Value) bool {
+	changed := false
 	for i, a := range v.Args {
 		if a.Op == ssaop.OpCopy {
 			v.SetArg(i, copySource(a))
+			changed = true
 		}
 	}
+	return changed
 }
 
 // phielim eliminates redundant phi values from f.
@@ -103,23 +112,35 @@ func copyelimValue(v *ssa.Value) {
 //
 // and would that be useful?
 func phielim(f *ssa.Func) {
+	phielimChanged(f)
+}
+
+func phielimChanged(f *ssa.Func) bool {
+	anyChange := false
 	for {
 		change := false
 		for _, b := range f.Blocks {
 			for _, v := range b.Values {
 				// This is an early place in SSA where all values are examined.
 				// Rewrite all 0-sized Go values to remove accessors, dereferences, loads, etc.
-				if t := v.Type; (t.IsStruct() || t.IsArray()) && t.Size() == 0 {
+				if t := v.Type; (t.IsStruct() || t.IsArray()) && t.Size() == 0 && v.Op != ssaop.OpEmpty {
 					v.Reset(ssaop.OpEmpty)
+					anyChange = true
 				}
 				// Modify all values so no arg (including args
 				// of OpCopy) is a copy.
-				copyelimValue(v)
-				change = ssa.PhiElimValue(v) || change
+				if copyelimValue(v) {
+					anyChange = true
+				}
+				if v.Op == ssaop.OpPhi && ssa.PhiElimValue(v) {
+					change = true
+					anyChange = true
+				}
 			}
 		}
 		if !change {
 			break
 		}
 	}
+	return anyChange
 }

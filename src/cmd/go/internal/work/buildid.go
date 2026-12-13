@@ -11,6 +11,9 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -20,6 +23,7 @@ import (
 	"cmd/go/internal/fsys"
 	"cmd/go/internal/str"
 	"cmd/internal/buildid"
+	"cmd/internal/goobj"
 	"cmd/internal/pathcache"
 	"cmd/internal/quoted"
 	"cmd/internal/telemetry/counter"
@@ -168,6 +172,12 @@ func (b *Builder) toolID(name string) string {
 		if name == "vet" {
 			path = VetTool
 			desc = VetTool
+		}
+
+		if len(cfg.BuildToolexec) == 0 && (name != "vet" || path == base.Tool("vet")) && strings.Contains(runtime.Version(), "devel") && cfg.GOROOT != "" && strings.HasPrefix(filepath.Clean(path), filepath.Clean(cfg.GOROOT)+string(filepath.Separator)) {
+			if id, err := buildid.ReadFile(path); err == nil && id != "" {
+				return buildObjectID(id)
+			}
 		}
 
 		cmdline := str.StringList(cfg.BuildToolexec, path, "-V=full")
@@ -605,6 +615,71 @@ func (b *Builder) useCache(a *Action, actionHash cache.ActionID, target string, 
 	}
 
 	// Check to see if the action output is cached.
+	if (a.Mode == "build" || a.Mode == "build-export") && !b.NeedExport && len(cfg.BuildToolexec) == 0 && cfg.BuildToolchainName == "gc" && (a.Package == nil || a.Package.Shlib == "") {
+		if file, loc, hasPack, entry, err := cache.GetFileOrPack(c, actionHash); err == nil {
+			if hasPack {
+				if dc, ok := c.(*cache.DiskCache); ok {
+					if buildID, ok := dc.GetBuildID(entry.OutputID); ok {
+						if printOutput {
+							showStdout(b, c, a, "stdout") // compile output
+						}
+						a.builtPack = goobj.FormatPackSpec(loc.DataOff, loc.StoredSize, loc.RawSize, loc.CodecFlags, loc.PackPath)
+						a.builtOutputID = entry.OutputID
+						a.Target = "DO NOT USE - using cache"
+						a.buildID = buildID
+						if a.json != nil {
+							a.json.BuildID = a.buildID
+						}
+						if p := a.Package; p != nil && target != "" {
+							p.Stale = true
+							p.StaleReason = "not installed but available in build cache"
+						}
+						return true
+					}
+				}
+				pref, perr := goobj.ReadPackPrefix(loc.PackPath, loc.DataOff, loc.StoredSize, loc.RawSize, loc.CodecFlags, min(int(loc.RawSize), 512))
+				if perr == nil {
+					if buildID, ok := buildid.ReadArchiveBytes(pref); ok {
+						if dc, ok := c.(*cache.DiskCache); ok {
+							dc.SetBuildID(entry.OutputID, buildID)
+						}
+						if printOutput {
+							showStdout(b, c, a, "stdout") // compile output
+						}
+						a.builtPack = goobj.FormatPackSpec(loc.DataOff, loc.StoredSize, loc.RawSize, loc.CodecFlags, loc.PackPath)
+						a.builtOutputID = entry.OutputID
+						a.Target = "DO NOT USE - using cache"
+						a.buildID = buildID
+						if a.json != nil {
+							a.json.BuildID = a.buildID
+						}
+						if p := a.Package; p != nil && target != "" {
+							p.Stale = true
+							p.StaleReason = "not installed but available in build cache"
+						}
+						return true
+					}
+				}
+			} else if file != "" {
+				if buildID, err := buildid.ReadFile(file); err == nil {
+					if printOutput {
+						showStdout(b, c, a, "stdout") // compile output
+					}
+					a.built = file
+					a.Target = "DO NOT USE - using cache"
+					a.buildID = buildID
+					if a.json != nil {
+						a.json.BuildID = a.buildID
+					}
+					if p := a.Package; p != nil && target != "" {
+						p.Stale = true
+						p.StaleReason = "not installed but available in build cache"
+					}
+					return true
+				}
+			}
+		}
+	}
 	if file, _, err := cache.GetFile(c, actionHash); err == nil {
 		if a.Mode == "preprocess PGO profile" {
 			// Preprocessed PGO profiles don't embed a build ID, so
@@ -737,6 +812,87 @@ func (b *Builder) updateBuildID(a *Action, target string) error {
 	// giving it the build id actionID/exportID/exportID, while the
 	// object data still has the original actionID/actionID/actionID.
 	// We'll have to update both of those to actionID/exportID/objectID.
+	if a.Mode == "build" && a.buildID != "" && len(cfg.BuildToolexec) == 0 && cfg.BuildToolchainName == "gc" {
+		if info, serr := os.Stat(target); serr == nil && info.Size() <= 64<<20 {
+			raw, rerr := os.ReadFile(target)
+			if rerr == nil && len(raw) >= 68 && string(raw[:8]) == "!<arch>\n" && raw[66] == '`' && raw[67] == '\n' {
+				id := buildid.HashToString(a.actionID)
+				objectBuildID := id + buildIDSeparator + id + buildIDSeparator + id
+
+				var matches []int64
+				var objectOffset int64
+				if strings.TrimSpace(string(raw[8:24])) == "__.PKGDEF" {
+					if sz, perr := strconv.ParseInt(strings.TrimSpace(string(raw[56:66])), 10, 64); perr == nil && sz >= 0 {
+						const pkgStart = 68
+						end := min(pkgStart+int(sz), len(raw))
+						em, _ := buildid.FindAndHashBytes(raw[pkgStart:end], a.buildID)
+						for _, m := range em {
+							matches = append(matches, int64(pkgStart)+m)
+						}
+						objectOffset = int64(end)
+					}
+				}
+				om, objectHash := buildid.FindAndHashBytes(raw[objectOffset:], objectBuildID)
+				for _, m := range om {
+					matches = append(matches, objectOffset+m)
+				}
+
+				exportID := buildExportID(a.Deps[0].buildID)
+				newID := buildActionID(a.buildID) + buildIDSeparator + exportID + buildIDSeparator + buildid.HashToString(objectHash)
+				if len(newID) != len(a.buildID) {
+					return fmt.Errorf("internal error: build ID length mismatch %q vs %q", a.buildID, newID)
+				}
+				a.buildID = newID
+				if a.json != nil {
+					a.json.BuildID = a.buildID
+				}
+				if len(matches) == 0 {
+					return nil
+				}
+				newIDBytes := []byte(newID)
+				for _, pos := range matches {
+					copy(raw[pos:pos+int64(len(newIDBytes))], newIDBytes)
+				}
+				if err := b.rewriteBuildID(a, target, newID, matches); err != nil {
+					return err
+				}
+				if a.output == nil {
+					panic("internal error: a.output not set")
+				}
+				var outputID cache.OutputID
+				var perr error
+				if b.NeedExport {
+					outputID, _, perr = c.Put(a.actionID, bytes.NewReader(raw))
+					if perr == nil {
+						if dc, ok := c.(*cache.DiskCache); ok {
+							dc.SetBuildID(outputID, a.buildID)
+						}
+					}
+				} else if !cfg.BuildX {
+					outputID, _, perr = cache.PutBytesAsync(c, a.actionID, raw, true, a.buildID)
+				} else {
+					outputID, _, perr = cache.PutOptional(c, a.actionID, bytes.NewReader(raw))
+					if perr == nil {
+						if dc, ok := c.(*cache.DiskCache); ok {
+							dc.SetBuildID(outputID, a.buildID)
+						}
+					}
+				}
+				if perr == nil && cfg.BuildX {
+					sh.ShowCmd("", "%s # internal", joinUnambiguously(str.StringList("cp", target, c.OutputFile(outputID))))
+				}
+				if b.NeedExport {
+					if perr != nil {
+						return perr
+					}
+					a.Package.Export = c.OutputFile(outputID)
+					a.Package.BuildID = a.buildID
+				}
+				return nil
+			}
+		}
+	}
+
 	objectBuildID := a.buildID
 	if a.Mode == "build" {
 		id := buildid.HashToString(a.actionID)
@@ -769,29 +925,47 @@ func (b *Builder) updateBuildID(a *Action, target string) error {
 	// much larger, so the cache-footprint-to-utility ratio
 	// of executables is much lower for executables.
 	if a.Mode == "build" {
-		r, err := os.Open(target)
-		if err == nil {
-			if a.output == nil {
-				panic("internal error: a.output not set")
-			}
-			var outputID cache.OutputID
-			if b.NeedExport {
-				// a.Package.Export below points into the cache.
-				outputID, _, err = c.Put(a.actionID, r)
-			} else {
-				outputID, _, err = cache.PutOptional(c, a.actionID, r)
-			}
-			r.Close()
-			if err == nil && cfg.BuildX {
-				sh.ShowCmd("", "%s # internal", joinUnambiguously(str.StringList("cp", target, c.OutputFile(outputID))))
-			}
-			if b.NeedExport {
-				if err != nil {
-					return err
+		if a.output == nil {
+			panic("internal error: a.output not set")
+		}
+		var outputID cache.OutputID
+		var err error
+		usedAsync := false
+		if !b.NeedExport && !cfg.BuildX {
+			if fi, serr := os.Stat(target); serr == nil && fi.Size() <= 64<<20 {
+				if data, rerr := os.ReadFile(target); rerr == nil {
+					outputID, _, err = cache.PutBytesAsync(c, a.actionID, data, true, a.buildID)
+					usedAsync = true
 				}
-				a.Package.Export = c.OutputFile(outputID)
-				a.Package.BuildID = a.buildID
 			}
+		}
+		if !usedAsync {
+			var r *os.File
+			r, err = os.Open(target)
+			if err == nil {
+				if b.NeedExport {
+					// a.Package.Export below points into the cache.
+					outputID, _, err = c.Put(a.actionID, r)
+				} else {
+					outputID, _, err = cache.PutOptional(c, a.actionID, r)
+				}
+				r.Close()
+				if err == nil {
+					if dc, ok := c.(*cache.DiskCache); ok {
+						dc.SetBuildID(outputID, a.buildID)
+					}
+				}
+			}
+		}
+		if err == nil && cfg.BuildX {
+			sh.ShowCmd("", "%s # internal", joinUnambiguously(str.StringList("cp", target, c.OutputFile(outputID))))
+		}
+		if b.NeedExport {
+			if err != nil {
+				return err
+			}
+			a.Package.Export = c.OutputFile(outputID)
+			a.Package.BuildID = a.buildID
 		}
 	}
 	if c, ok := c.(*cache.DiskCache); a.Mode == "link" && a.CacheExecutable && ok {

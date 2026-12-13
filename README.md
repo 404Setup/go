@@ -29,9 +29,13 @@ Measured on `linux/amd64` (Intel Xeon @ 2.30GHz, AVX2, `-cpu=2`) against upstrea
 | Compiler (`-o3`/`-fmth`) | `LoopUnrollFull` (8-trip) / `math.Pow` | 6.42 / 96.85 ns | **2.73 / 53.06 ns** | **2.35× / 1.83×** |
 | Stack SBO | `make([]byte, 128)` / `[]byte(s)` (48 B) | 100.2 / 45.70 ns | **5.50 / 3.13 ns** | **1 → 0 allocs** |
 | Runtime / `reflect` | `GCSpanSetResetEmpty` / `reflect.Comparable` | — / 320.5 ns | **932.9 / 30.31 ns** | **7 → 0 allocs** |
-| Build (`2 vCPU`) | Cold `go build std` / `go test fmt encoding/{json,hex}` | **45.75 / 13.99 s** | 63.50 / 20.35 s | +38.8% / +45.5% |
-| Build Cache Size | `GOCACHE` (`std` + `cmd/go` + tests) | 260.0 MB | **148.2 MB** | **-43.0%** |
-| Build Cache Files | `GOCACHE` total files | 3,931 | **1,156** | **-70.6%** |
+| Build (`2 vCPU`, cold) | `go build std` (`383` vs `478` pkgs) / 30-pkg app | 69.83 s / 16.30 s | **71.27 s / 12.03 s** | **+22% pkg throughput / 1.35×** |
+| Build (`2 vCPU`, warm) | `go test fmt encoding/{json,hex}` / 30-pkg app | 415.7 / 166.2 ms | **214.9 / 64.5 ms** | **1.93× / 2.58×** |
+| Build Cache (`std`) | `GOCACHE` size / total files (`go build std`) | 182.9 MB / 2,696 | **56.36 MB / 18** | **3.25× smaller / 150× fewer** |
+| Build Cache (`go test`) | `go test fmt encoding/{json,hex}` (`GOCACHE`) | 138.8 MB / 2,236 | **36.53 MB / 18** | **3.80× smaller / 124× fewer** |
+| Large Monorepo (290 pkgs) | Warm `build` / `test` / `vet` (`8.69 GB` `1.27.4` cache) | 12.05 / 13.18 / 12.52 s | **0.167 / 0.520 / 0.276 s** | **72.1× / 25.3× / 45.3×** |
+| Large Monorepo (incr.) | 1-pkg edit `go build` / `go test` / first `go vet` | 12.51 / 15.34 / 23.40 s | **0.505 / 0.880 / 9.87 s** | **24.8× / 17.4× / 2.37×** |
+| Large Monorepo (`GOCACHE`) | `GOCACHE` size / total files (290 pkgs, 4 GB specs) | 8.69 GB / 8,850 | **1.99 GB / 18** | **4.37× smaller / 492× fewer** |
 
 ### Concurrency (`sync/v2`, `sync/atomic/v2`)
 

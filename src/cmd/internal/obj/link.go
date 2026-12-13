@@ -1209,9 +1209,9 @@ type Link struct {
 	Pathname             string
 	Pkgpath              string // the current package's import path
 
-	hashmu          sync.Mutex       // protects hash, funchash
-	hash            sync.Map         // name(string) -> sym(*syncOnce) mapping
-	funchash        sync.Map         // name(string) -> sym(*syncOnce) mapping for ABIInternal syms
+	hashmu          sync.Mutex       // protects serial symbol init callbacks
+	hash            symTable         // name(string) -> sym(*symOnce) mapping
+	funchash        symTable         // name(string) -> sym(*symOnce) mapping for ABIInternal syms
 	statichash      map[string]*LSym // name -> sym mapping for static syms
 	PosTable        src.PosTable
 	InlTree         InlTree // global inlining tree used by gc/inl.go
@@ -1259,7 +1259,12 @@ type Link struct {
 	Fingerprint goobj.FingerprintType // fingerprint of symbol indices, to catch index mismatch
 }
 
-// symOnce is a "marker" value for our sync.Maps. We insert it on lookup and
+type symTable struct {
+	mu sync.Mutex
+	m  map[string]*symOnce
+}
+
+// symOnce is a "marker" value for our symbol tables. We insert it on lookup and
 // use the atomic value to check whether initialization has been completed.
 type symOnce struct {
 	sym    LSym

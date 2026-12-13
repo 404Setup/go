@@ -46,6 +46,7 @@ import (
 
 func (ctxt *Link) readImportCfg(file string) {
 	ctxt.PackageFile = make(map[string]string)
+	ctxt.PackagePack = make(map[string]string)
 	ctxt.PackageShlib = make(map[string]string)
 	data, err := os.ReadFile(file)
 	if err != nil {
@@ -78,6 +79,11 @@ func (ctxt *Link) readImportCfg(file string) {
 				log.Fatalf(`%s:%d: invalid packagefile: syntax is "packagefile path=filename"`, file, lineNum)
 			}
 			ctxt.PackageFile[before] = after
+		case "packagepack":
+			if before == "" || after == "" {
+				log.Fatalf(`%s:%d: invalid packagepack: syntax is "packagepack path=spec"`, file, lineNum)
+			}
+			ctxt.PackagePack[before] = after
 		case "packageshlib":
 			if before == "" || after == "" {
 				log.Fatalf(`%s:%d: invalid packageshlib: syntax is "packageshlib path=filename"`, file, lineNum)
@@ -106,8 +112,13 @@ func findlib(ctxt *Link, lib string) (string, bool) {
 	if ctxt.linkShared && ctxt.PackageShlib[name] != "" {
 		pname = ctxt.PackageShlib[name]
 		isshlib = true
-	} else if ctxt.PackageFile != nil {
+	} else if ctxt.PackageFile != nil || ctxt.PackagePack != nil {
 		pname = ctxt.PackageFile[name]
+		if pname == "" && ctxt.PackagePack != nil {
+			if spec := ctxt.PackagePack[name]; spec != "" {
+				pname = "pack:" + spec
+			}
+		}
 		if pname == "" {
 			ctxt.Logf("cannot find package %s (using -importcfg)\n", name)
 			return "", false

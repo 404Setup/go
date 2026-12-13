@@ -235,6 +235,9 @@ type Inline struct {
 	// initializing the result parameters until immediately before the
 	// "return" statement.
 	CanDelayResults bool
+
+	// HasDynamicMakeSlice reports whether the body contains a dynamic make([]T, ...).
+	HasDynamicMakeSlice bool
 }
 
 // A Mark represents a scope boundary.

@@ -102,6 +102,8 @@ type Link struct {
 	moduledataItabSizeOffset int64
 
 	PackageFile  map[string]string
+	PackagePack  map[string]string
+	packedCache  map[string][]byte
 	PackageShlib map[string]string
 
 	tramps           []loader.Sym      // trampolines

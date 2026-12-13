@@ -294,6 +294,9 @@ func sortLoadStores(bb *ssa.Block, loadStores []*ssa.Value, memoryOrders map[ssa
 }
 
 func mem2reg(f *ssa.Func) {
+	if !f.MayHaveLocalAddr {
+		return
+	}
 	changed := false
 	st := f.NewStats("mem2reg")
 

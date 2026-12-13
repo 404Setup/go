@@ -31,23 +31,17 @@ var Ctxt *obj.Link
 func PkgLinksym(prefix, name string, abi obj.ABI) *obj.LSym {
 	if name == "_" {
 		// TODO(mdempsky): Cleanup callers and Fatalf instead.
-		return linksym(prefix, "_", abi)
+		return Ctxt.LookupPkgSym(prefix, "_", 0, abi)
 	}
-	sep := "."
+	sep := byte('.')
 	if ReservedImports[prefix] {
-		sep = ":"
+		sep = ':'
 	}
-	return linksym(prefix, prefix+sep+name, abi)
+	return Ctxt.LookupPkgSym(prefix, name, sep, abi)
 }
 
 // Linkname returns the linker symbol for the given name as it might
 // appear within a //go:linkname directive.
 func Linkname(name string, abi obj.ABI) *obj.LSym {
-	return linksym("_", name, abi)
-}
-
-// linksym is an internal helper function for implementing the above
-// exported APIs.
-func linksym(pkg, name string, abi obj.ABI) *obj.LSym {
-	return Ctxt.LookupABIInit(name, abi, func(r *obj.LSym) { r.Pkg = pkg })
+	return Ctxt.LookupPkgSym("_", name, 0, abi)
 }

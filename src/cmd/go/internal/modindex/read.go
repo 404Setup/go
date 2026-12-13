@@ -13,11 +13,13 @@ import (
 	"go/token"
 	"internal/godebug"
 	"internal/goroot"
+	"io"
 	"path"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -81,14 +83,23 @@ const modTimeCutoff = 2 * time.Second
 // located at filesystem path pkgdir.
 func dirHash(modroot, pkgdir string) (cache.ActionID, error) {
 	h := cache.NewHash("moduleIndex")
-	fmt.Fprintf(h, "modroot %s\n", modroot)
-	fmt.Fprintf(h, "package %s %s %v\n", runtime.Version(), indexVersion, pkgdir)
+	_, _ = io.WriteString(h, "modroot ")
+	_, _ = io.WriteString(h, modroot)
+	_, _ = io.WriteString(h, "\npackage ")
+	_, _ = io.WriteString(h, runtime.Version())
+	_, _ = io.WriteString(h, " ")
+	_, _ = io.WriteString(h, indexVersion)
+	_, _ = io.WriteString(h, " ")
+	_, _ = io.WriteString(h, pkgdir)
+	_, _ = io.WriteString(h, "\n")
 	dirs, err := fsys.ReadDir(pkgdir)
 	if err != nil {
 		// pkgdir might not be a directory. give up on hashing.
 		return cache.ActionID{}, ErrNotIndexed
 	}
 	cutoff := time.Now().Add(-modTimeCutoff)
+	var stack [256]byte
+	buf := stack[:0]
 	for _, d := range dirs {
 		if d.IsDir() {
 			continue
@@ -109,11 +120,19 @@ func dirHash(modroot, pkgdir string) (cache.ActionID, error) {
 		if err != nil {
 			return cache.ActionID{}, ErrNotIndexed
 		}
-		if info.ModTime().After(cutoff) {
+		mt := info.ModTime()
+		if mt.After(cutoff) {
 			return cache.ActionID{}, ErrNotIndexed
 		}
 
-		fmt.Fprintf(h, "file %v %v %v\n", info.Name(), info.ModTime(), info.Size())
+		buf = append(buf[:0], "file "...)
+		buf = append(buf, info.Name()...)
+		buf = append(buf, ' ')
+		buf = strconv.AppendInt(buf, mt.UnixNano(), 10)
+		buf = append(buf, ' ')
+		buf = strconv.AppendInt(buf, info.Size(), 10)
+		buf = append(buf, '\n')
+		_, _ = h.Write(buf)
 	}
 	return h.Sum(), nil
 }

@@ -7,6 +7,7 @@ package bio
 
 import (
 	"bufio"
+	"bytes"
 	"io"
 	"log"
 	"os"
@@ -14,7 +15,9 @@ import (
 
 // Reader implements a seekable buffered io.Reader.
 type Reader struct {
-	f *os.File
+	f   *os.File
+	br  *bytes.Reader
+	raw []byte
 	*bufio.Reader
 }
 
@@ -50,11 +53,27 @@ func NewReader(f *os.File) *Reader {
 	return &Reader{f: f, Reader: bufio.NewReaderSize(f, bioBufSize)}
 }
 
+// NewBytesReader returns a Reader backed by an in-memory byte slice.
+func NewBytesReader(data []byte) *Reader {
+	br := bytes.NewReader(data)
+	return &Reader{br: br, raw: data, Reader: bufio.NewReaderSize(br, min(max(len(data), 16), bioBufSize))}
+}
+
 func (r *Reader) MustSeek(offset int64, whence int) int64 {
 	if whence == 1 {
 		offset -= int64(r.Buffered())
 	}
-	off, err := r.f.Seek(offset, whence)
+	var off int64
+	var err error
+	if r.br != nil {
+		off, err = r.br.Seek(offset, whence)
+		if err != nil {
+			log.Fatalf("seeking in output: %v", err)
+		}
+		r.Reset(r.br)
+		return off
+	}
+	off, err = r.f.Seek(offset, whence)
 	if err != nil {
 		log.Fatalf("seeking in output: %v", err)
 	}
@@ -74,6 +93,14 @@ func (w *Writer) MustSeek(offset int64, whence int) int64 {
 }
 
 func (r *Reader) Offset() int64 {
+	if r.br != nil {
+		off, err := r.br.Seek(0, 1)
+		if err != nil {
+			log.Fatalf("seeking in output [0, 1]: %v", err)
+		}
+		off -= int64(r.Buffered())
+		return off
+	}
 	off, err := r.f.Seek(0, 1)
 	if err != nil {
 		log.Fatalf("seeking in output [0, 1]: %v", err)
@@ -94,6 +121,9 @@ func (w *Writer) Offset() int64 {
 }
 
 func (r *Reader) Close() error {
+	if r.f == nil {
+		return nil
+	}
 	return r.f.Close()
 }
 
@@ -110,6 +140,11 @@ func (r *Reader) File() *os.File {
 	return r.f
 }
 
+// Bytes returns the underlying slice if r was constructed with NewBytesReader.
+func (r *Reader) Bytes() []byte {
+	return r.raw
+}
+
 func (w *Writer) File() *os.File {
 	return w.f
 }
@@ -122,6 +157,15 @@ func (w *Writer) File() *os.File {
 func (r *Reader) Slice(length uint64) ([]byte, bool, error) {
 	if length == 0 {
 		return []byte{}, false, nil
+	}
+	if r.br != nil {
+		off := r.Offset()
+		if off < 0 || off > int64(len(r.raw)) || length > uint64(int64(len(r.raw))-off) {
+			return nil, false, io.ErrUnexpectedEOF
+		}
+		data := r.raw[off : off+int64(length)]
+		r.MustSeek(off+int64(length), 0)
+		return data, false, nil
 	}
 
 	data, ok := r.sliceOS(length)

@@ -62,6 +62,15 @@ type Config struct {
 	HaveBswap16    bool      // architecture implements Bswap16
 	HaveCondSelect bool      // architecture implements CondSelect
 
+	// Precomputed register allocator constants for fast per-Func init.
+	HasCachedRegs         bool
+	SPReg                 ssaop.Register
+	SBReg                 ssaop.Register
+	GReg                  ssaop.Register
+	ZeroIntReg            ssaop.Register
+	BaseAllocatable       ssaop.RegMask
+	BaseAllocatableNoLink ssaop.RegMask
+
 	// MulRecipes[x] = function to build v * x from v.
 	MulRecipes map[int64]mulRecipe
 }

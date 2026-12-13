@@ -100,10 +100,33 @@ type DiskCache struct {
 	sampleAcc      atomic.Int64 // random offset in [0, sizeSample) plus bytes added
 	used           sync.Map          // map[usedKey]struct{} of entries accessed by this process
 	refreshOnce    sync.Once         // starts the background keepalive goroutine on first access
-	idxMu          [256]sync.RWMutex // serializes per-bucket idx reads/writes in-process
-	packMu         [256]sync.RWMutex // serializes per-bucket pack reads/writes in-process
-	lowDiskOnce    sync.Once         // checks lowDiskFree on the first optional put
-	lowDisk        bool              // disk was nearly full, so skip optional puts
+	idxMu          [numShards]sync.RWMutex // serializes per-bucket idx reads/writes in-process
+	packMu         [numShards]sync.RWMutex // serializes per-bucket pack reads/writes in-process
+	idxMem         [numShards]*idxShardCache
+	pidxMem        [numShards]*pidxShardCache
+	maxPackLimit   int                     // optional override in tests; 0 uses defaultMaxPackSize
+	lowDiskOnce    sync.Once               // checks lowDiskFree on the first optional put
+	lowDisk        bool                    // disk was nearly full, so skip optional puts
+	packUnsupported atomic.Bool
+
+	bidsMu      sync.RWMutex
+	bidsLoaded  bool
+	bidsMap     map[OutputID]string
+	bidsPending []bidEntry
+
+	asyncFlushMu      sync.Mutex
+	asyncMu           sync.Mutex
+	asyncHasPending   atomic.Bool
+	pendingActions    map[ActionID]int
+	pendingOutputs    map[OutputID]int
+	encodedPack       [numShards][]asyncPackedItem
+	encodedIdx        [numShards][]asyncIdxItem
+	asyncPendingBytes atomic.Int64
+	asyncWG           sync.WaitGroup
+	asyncWorkerOnce   sync.Once
+	asyncCloseOnce    sync.Once
+	asyncWorkerWG     sync.WaitGroup
+	asyncCh           chan asyncJob
 }
 
 // Open opens and returns the cache in the given directory.
@@ -129,7 +152,7 @@ func Open(dir string) (*DiskCache, error) {
 		if err := ensureSubdirs(dir); err != nil {
 			return nil, err
 		}
-	} else if fi1, err1 := os.Stat(filepath.Join(dir, "ff")); err1 != nil || !fi1.IsDir() {
+	} else if fi1, err1 := os.Stat(filepath.Join(dir, hexByte[numShards-1])); err1 != nil || !fi1.IsDir() {
 		if err := ensureSubdirs(dir); err != nil {
 			return nil, err
 		}
@@ -150,8 +173,8 @@ func Open(dir string) (*DiskCache, error) {
 }
 
 func ensureSubdirs(dir string) error {
-	for i := 0; i < 256; i++ {
-		name := filepath.Join(dir, fmt.Sprintf("%02x", i))
+	for i := 0; i < numShards; i++ {
+		name := filepath.Join(dir, hexByte[i])
 		if err := os.MkdirAll(name, 0o777); err != nil {
 			return err
 		}
@@ -161,7 +184,7 @@ func ensureSubdirs(dir string) error {
 
 // fileName returns the name of the file corresponding to the given id.
 func (c *DiskCache) fileName(id [HashSize]byte, key string) string {
-	return filepath.Join(c.dir, fmt.Sprintf("%02x", id[0]), fmt.Sprintf("%x", id)+"-"+key)
+	return filepath.Join(c.dir, hexByte[shardOf(id[0])], fmt.Sprintf("%x", id)+"-"+key)
 }
 
 // An entryNotFoundError indicates that a cache entry was not found, with an
@@ -245,6 +268,9 @@ type Entry struct {
 
 // get is Get but does not respect verify mode, so that Put can use it.
 func (c *DiskCache) get(id ActionID) (Entry, error) {
+	if c.isActionPending(id) {
+		_ = c.Flush()
+	}
 	if e, found, unsupported := c.getIdxEntry(id); found && !unsupported {
 		return e, nil
 	}
@@ -329,6 +355,48 @@ func GetFile(c Cache, id ActionID) (file string, entry Entry, err error) {
 	return file, entry, nil
 }
 
+// GetFileOrPack looks up id in c, returning either a pack location (when packed
+// and not yet materialized on disk as a standalone -d file) or a standalone file path.
+func GetFileOrPack(c Cache, id ActionID) (file string, loc PackLoc, hasPack bool, entry Entry, err error) {
+	entry, err = c.Get(id)
+	if err != nil {
+		return "", PackLoc{}, false, Entry{}, err
+	}
+	if dc, ok := c.(*DiskCache); ok {
+		if dc.isOutputPending(entry.OutputID) {
+			_ = dc.Flush()
+		}
+		dfile := dc.fileName(entry.OutputID, "d")
+		info, serr := os.Stat(dfile)
+		if serr == nil {
+			if info.IsDir() {
+				file = dc.OutputFile(entry.OutputID)
+				finfo, ferr := os.Stat(file)
+				if ferr != nil {
+					return "", PackLoc{}, false, Entry{}, &entryNotFoundError{Err: ferr}
+				}
+				if finfo.Size() != entry.Size {
+					return "", PackLoc{}, false, Entry{}, &entryNotFoundError{Err: errors.New("file incomplete")}
+				}
+				return file, PackLoc{}, false, entry, nil
+			}
+			if info.Size() != entry.Size {
+				return "", PackLoc{}, false, Entry{}, &entryNotFoundError{Err: errors.New("file incomplete")}
+			}
+			dc.markUsed(dfile)
+			dc.noteUsed(entry.OutputID, 'd')
+			return dfile, PackLoc{}, false, entry, nil
+		}
+		if os.IsNotExist(serr) {
+			if ploc, hit, perr := dc.getPackLoc(entry.OutputID, entry.Size); perr == nil && hit {
+				return "", ploc, true, entry, nil
+			}
+		}
+	}
+	file, entry, err = GetFile(c, id)
+	return file, PackLoc{}, false, entry, err
+}
+
 // GetBytes looks up the action ID in the cache and returns
 // the corresponding output bytes.
 // GetBytes should only be used for data that can be expected to fit in memory.
@@ -338,6 +406,9 @@ func GetBytes(c Cache, id ActionID) ([]byte, Entry, error) {
 		return nil, entry, err
 	}
 	if dc, ok := c.(*DiskCache); ok {
+		if dc.isOutputPending(entry.OutputID) {
+			_ = dc.Flush()
+		}
 		if data, found, perr := dc.getPackedBytes(entry.OutputID, entry.Size); perr == nil && found {
 			if sha256.Sum256(data) != entry.OutputID {
 				return nil, entry, &entryNotFoundError{Err: errors.New("bad checksum")}
@@ -368,6 +439,9 @@ func GetMmap(c Cache, id ActionID) ([]byte, Entry, bool, error) {
 		return nil, entry, false, err
 	}
 	if dc, ok := c.(*DiskCache); ok {
+		if dc.isOutputPending(entry.OutputID) {
+			_ = dc.Flush()
+		}
 		if data, found, perr := dc.getPackedBytes(entry.OutputID, entry.Size); perr == nil && found {
 			return data, entry, false, nil
 		}
@@ -516,6 +590,7 @@ func (c *DiskCache) takeSampledAdded() int64 {
 // flush records any pending sampled bytes in size.txt without scanning the cache.
 // It runs via base.AtExit, so it must not report errors or exit.
 func (c *DiskCache) flush() {
+	_ = c.Flush()
 	if !c.trimBuildCache || c.sampleAcc.Load() < c.sizeSample {
 		return
 	}
@@ -821,7 +896,22 @@ func (c *DiskCache) refreshUsed() {
 }
 
 func (c *DiskCache) Close() error {
-	return c.trim(c.openTime) // never delete this go command's own output
+	cerr := c.closeAsync()
+	terr := c.trim(c.openTime) // never delete this go command's own output
+	for s := range c.idxMem {
+		c.idxMu[s].Lock()
+		c.invalidateIdxMemLocked(s)
+		c.idxMu[s].Unlock()
+	}
+	for s := range c.pidxMem {
+		c.packMu[s].Lock()
+		c.invalidatePidxMemLocked(s)
+		c.packMu[s].Unlock()
+	}
+	if terr != nil {
+		return terr
+	}
+	return cerr
 }
 
 // Trim removes old cache entries that are likely not to be reused.
@@ -914,7 +1004,7 @@ func (c *DiskCache) trim(youngGenAsOf time.Time) error {
 		return err
 	}
 
-	// Trim the 256 subdirectories in parallel without holding the lock.
+	// Trim the subdirectories in parallel without holding the lock.
 	// We subtract an additional mtimeInterval
 	// to account for the imprecision of our "last used" mtimes.
 	cutoff := now.Add(-trimLimit - mtimeInterval)
@@ -944,13 +1034,13 @@ func (c *DiskCache) trim(youngGenAsOf time.Time) error {
 		limit = 32
 	}
 	q := par.NewQueue(min(runtime.GOMAXPROCS(0), limit))
-	var perDir [256]trimStats
-	for i := range 256 {
+	var perDir [numShards]trimStats
+	for i := range numShards {
 		q.Add(func() {
 			if isInterrupted() {
 				return
 			}
-			subdir := filepath.Join(c.dir, fmt.Sprintf("%02x", i))
+			subdir := filepath.Join(c.dir, hexByte[i])
 			c.trimSubdir(subdir, remove, &perDir[i])
 		})
 	}
@@ -1051,13 +1141,13 @@ func (c *DiskCache) trimLegacy() error {
 		return nil
 	}
 
-	// Trim each of the 256 subdirectories.
+	// Trim each of the subdirectories.
 	// We subtract an additional mtimeInterval
 	// to account for the imprecision of our "last used" mtimes.
 	cutoff := now.Add(-trimLimit - mtimeInterval)
 	remove := func(mt time.Time) bool { return mt.Before(cutoff) }
-	for i := 0; i < 256; i++ {
-		subdir := filepath.Join(c.dir, fmt.Sprintf("%02x", i))
+	for i := 0; i < numShards; i++ {
+		subdir := filepath.Join(c.dir, hexByte[i])
 		c.trimSubdir(subdir, remove, nil)
 	}
 
@@ -1355,6 +1445,7 @@ func (c *DiskCache) put(id ActionID, executableName string, file io.ReadSeeker, 
 		err  error
 	)
 
+	maxPack := int64(c.maxPackSize())
 	if br, ok := file.(*bytes.Reader); ok {
 		size = br.Size()
 		var smallData []byte
@@ -1364,14 +1455,23 @@ func (c *DiskCache) put(id ActionID, executableName string, file io.ReadSeeker, 
 			if executableName == "" {
 				smallData = []byte{}
 			}
-		} else if size <= maxPackPayloadSize && executableName == "" {
+		} else if executableName == "" && size <= maxPack {
 			if _, err = br.Seek(0, 0); err != nil {
 				return OutputID{}, 0, err
 			}
 			bufPtr = copyBufPool.Get().(*[]byte)
-			buf := (*bufPtr)[:size]
-			if _, err = io.ReadFull(br, buf); err != nil {
+			var buf []byte
+			if size <= int64(len(*bufPtr)) {
+				buf = (*bufPtr)[:size]
+			} else {
 				copyBufPool.Put(bufPtr)
+				bufPtr = nil
+				buf = make([]byte, int(size))
+			}
+			if _, err = io.ReadFull(br, buf); err != nil {
+				if bufPtr != nil {
+					copyBufPool.Put(bufPtr)
+				}
 				return OutputID{}, 0, err
 			}
 			out = sha256.Sum256(buf)
@@ -1407,63 +1507,107 @@ func (c *DiskCache) put(id ActionID, executableName string, file io.ReadSeeker, 
 			copyBufPool.Put(bufPtr)
 		}
 	} else {
+		var endSize int64 = -1
+		if executableName == "" {
+			if sz, serr := file.Seek(0, io.SeekEnd); serr == nil && sz >= 0 && sz <= maxPack {
+				endSize = sz
+			}
+		}
 		if _, err = file.Seek(0, 0); err != nil {
 			return OutputID{}, 0, err
 		}
-		bufPtr := copyBufPool.Get().(*[]byte)
-		buf := *bufPtr
-		n, rerr := io.ReadFull(file, buf)
-		switch {
-		case rerr == io.EOF || rerr == io.ErrUnexpectedEOF:
-			size = int64(n)
+		if endSize >= 0 && endSize <= maxPack {
+			size = endSize
+			var smallData []byte
+			var bufPtr *[]byte
 			if size == 0 {
 				out = emptyOutputID
+				smallData = []byte{}
 			} else {
-				out = sha256.Sum256(buf[:n])
-			}
-			var smallData []byte
-			if executableName == "" && n <= maxPackPayloadSize {
-				smallData = buf[:n]
+				bufPtr = copyBufPool.Get().(*[]byte)
+				var buf []byte
+				if size <= int64(len(*bufPtr)) {
+					buf = (*bufPtr)[:size]
+				} else {
+					copyBufPool.Put(bufPtr)
+					bufPtr = nil
+					buf = make([]byte, int(size))
+				}
+				if _, rerr := io.ReadFull(file, buf); rerr != nil {
+					if bufPtr != nil {
+						copyBufPool.Put(bufPtr)
+					}
+					return OutputID{}, 0, rerr
+				}
+				out = sha256.Sum256(buf)
+				smallData = buf
 			}
 			err = c.installData(out, size, executableName, fileMode, "", smallData, func(w io.Writer) error {
-				if n == 0 {
+				if size == 0 {
 					return nil
 				}
-				_, err := w.Write(buf[:n])
+				_, err := w.Write(smallData)
 				return err
 			})
-			copyBufPool.Put(bufPtr)
-		case rerr == nil:
-			tmp, tmpName, terr := c.createTempFile(fileMode)
-			if terr != nil {
+			if bufPtr != nil {
 				copyBufPool.Put(bufPtr)
-				return OutputID{}, 0, terr
 			}
-			h := sha256.New()
-			h.Write(buf[:n])
-			if _, werr := tmp.Write(buf[:n]); werr != nil {
+		} else {
+			bufPtr := copyBufPool.Get().(*[]byte)
+			buf := *bufPtr
+			n, rerr := io.ReadFull(file, buf)
+			switch {
+			case rerr == io.EOF || rerr == io.ErrUnexpectedEOF:
+				size = int64(n)
+				if size == 0 {
+					out = emptyOutputID
+				} else {
+					out = sha256.Sum256(buf[:n])
+				}
+				var smallData []byte
+				if executableName == "" && int64(n) <= maxPack {
+					smallData = buf[:n]
+				}
+				err = c.installData(out, size, executableName, fileMode, "", smallData, func(w io.Writer) error {
+					if n == 0 {
+						return nil
+					}
+					_, err := w.Write(buf[:n])
+					return err
+				})
 				copyBufPool.Put(bufPtr)
-				tmp.Close()
-				os.Remove(tmpName)
-				return OutputID{}, 0, werr
+			case rerr == nil:
+				tmp, tmpName, terr := c.createTempFile(fileMode)
+				if terr != nil {
+					copyBufPool.Put(bufPtr)
+					return OutputID{}, 0, terr
+				}
+				h := sha256.New()
+				h.Write(buf[:n])
+				if _, werr := tmp.Write(buf[:n]); werr != nil {
+					copyBufPool.Put(bufPtr)
+					tmp.Close()
+					os.Remove(tmpName)
+					return OutputID{}, 0, werr
+				}
+				copied, cerr := io.CopyBuffer(io.MultiWriter(tmp, h), file, buf)
+				copyBufPool.Put(bufPtr)
+				if cerr != nil {
+					tmp.Close()
+					os.Remove(tmpName)
+					return OutputID{}, 0, cerr
+				}
+				if cerr := tmp.Close(); cerr != nil {
+					os.Remove(tmpName)
+					return OutputID{}, 0, cerr
+				}
+				size = int64(n) + copied
+				h.Sum(out[:0])
+				err = c.installData(out, size, executableName, fileMode, tmpName, nil, nil)
+			default:
+				copyBufPool.Put(bufPtr)
+				return OutputID{}, 0, rerr
 			}
-			copied, cerr := io.CopyBuffer(io.MultiWriter(tmp, h), file, buf)
-			copyBufPool.Put(bufPtr)
-			if cerr != nil {
-				tmp.Close()
-				os.Remove(tmpName)
-				return OutputID{}, 0, cerr
-			}
-			if cerr := tmp.Close(); cerr != nil {
-				os.Remove(tmpName)
-				return OutputID{}, 0, cerr
-			}
-			size = int64(n) + copied
-			h.Sum(out[:0])
-			err = c.installData(out, size, executableName, fileMode, tmpName, nil, nil)
-		default:
-			copyBufPool.Put(bufPtr)
-			return OutputID{}, 0, rerr
 		}
 	}
 
@@ -1516,10 +1660,12 @@ func (c *DiskCache) installData(out OutputID, size int64, executableName string,
 		// directory exists. now set name to the inner file
 		name = filepath.Join(name, executableName)
 		info, err = os.Stat(name)
-	} else if err != nil && os.IsNotExist(err) && smallData != nil && !isArchivePrefix(smallData) {
-		if unsupported, perr := c.putPacked(out, smallData); !unsupported {
+	} else if err != nil && os.IsNotExist(err) && smallData != nil && !c.packUnsupported.Load() {
+		unsupported, perr := c.putPacked(out, smallData)
+		if !unsupported {
 			return perr
 		}
+		c.packUnsupported.Store(true)
 	}
 	var oldSize int64 // logical bytes already in the file, not counted again
 	if err == nil {

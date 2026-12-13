@@ -42,7 +42,7 @@ import (
 	"log"
 	"math"
 	"sort"
-	"sync"
+	"unsafe"
 )
 
 func Linknew(arch *LinkArch) *Link {
@@ -85,36 +85,147 @@ func (ctxt *Link) LookupABI(name string, abi ABI) *LSym {
 	return ctxt.LookupABIInit(name, abi, nil)
 }
 
-// LookupABIInit looks up a symbol with the given ABI.
-// If it does not exist, it creates it and
-// passes it to init for one-time initialization.
-func (ctxt *Link) LookupABIInit(name string, abi ABI, init func(s *LSym)) *LSym {
-	var hash *sync.Map
+func (t *symTable) lookupOrCreate(name string, abi ABI, inParallel bool) *symOnce {
+	if inParallel {
+		t.mu.Lock()
+	}
+	if t.m != nil {
+		if once := t.m[name]; once != nil {
+			if inParallel {
+				t.mu.Unlock()
+			}
+			return once
+		}
+	} else {
+		t.m = make(map[string]*symOnce, 64)
+	}
+	once := &symOnce{
+		sym: LSym{Name: name},
+	}
+	if abi != ABI0 {
+		once.sym.SetABI(abi)
+	}
+	t.m[name] = once
+	if inParallel {
+		t.mu.Unlock()
+	}
+	return once
+}
+
+func (t *symTable) lookupOrCreatePkg(pkg, name string, abi ABI, inParallel bool) *symOnce {
+	if inParallel {
+		t.mu.Lock()
+	}
+	if t.m != nil {
+		if once := t.m[name]; once != nil {
+			if inParallel {
+				t.mu.Unlock()
+			}
+			return once
+		}
+	} else {
+		t.m = make(map[string]*symOnce, 64)
+	}
+	once := &symOnce{
+		sym: LSym{Name: name, Pkg: pkg},
+	}
+	if abi != ABI0 {
+		once.sym.SetABI(abi)
+	}
+	once.inited.Store(true)
+	t.m[name] = once
+	if inParallel {
+		t.mu.Unlock()
+	}
+	return once
+}
+
+// LookupPkgSym looks up or creates a package symbol pkg + sep + name (or name if sep == 0)
+// without heap-allocating the joined string or an init closure on symbol hits.
+func (ctxt *Link) LookupPkgSym(pkg, name string, sep byte, abi ABI) *LSym {
+	var table *symTable
 	switch abi {
 	case ABI0:
-		hash = &ctxt.hash
+		table = &ctxt.hash
 	case ABIInternal:
-		hash = &ctxt.funchash
+		table = &ctxt.funchash
 	default:
 		panic("unknown ABI")
 	}
 
-	c, _ := hash.Load(name)
-	if c == nil {
-		once := &symOnce{
-			sym: LSym{Name: name},
-		}
-		once.sym.SetABI(abi)
-		c, _ = hash.LoadOrStore(name, once)
+	inParallel := ctxt.InParallel
+	if sep == 0 {
+		once := table.lookupOrCreatePkg(pkg, name, abi, inParallel)
+		return &once.sym
 	}
-	once := c.(*symOnce)
+
+	n := len(pkg) + 1 + len(name)
+	var stack [160]byte
+	if n <= len(stack) {
+		copy(stack[:], pkg)
+		stack[len(pkg)] = sep
+		copy(stack[len(pkg)+1:], name)
+		probe := unsafe.String(&stack[0], n)
+		if inParallel {
+			table.mu.Lock()
+		}
+		if table.m != nil {
+			if once := table.m[probe]; once != nil {
+				if inParallel {
+					table.mu.Unlock()
+				}
+				return &once.sym
+			}
+		} else {
+			table.m = make(map[string]*symOnce, 64)
+		}
+		owned := string(stack[:n])
+		once := &symOnce{
+			sym: LSym{Name: owned, Pkg: pkg},
+		}
+		if abi != ABI0 {
+			once.sym.SetABI(abi)
+		}
+		once.inited.Store(true)
+		table.m[owned] = once
+		if inParallel {
+			table.mu.Unlock()
+		}
+		return &once.sym
+	}
+
+	once := table.lookupOrCreatePkg(pkg, pkg+string(sep)+name, abi, inParallel)
+	return &once.sym
+}
+
+// LookupABIInit looks up a symbol with the given ABI.
+// If it does not exist, it creates it and
+// passes it to init for one-time initialization.
+func (ctxt *Link) LookupABIInit(name string, abi ABI, init func(s *LSym)) *LSym {
+	var table *symTable
+	switch abi {
+	case ABI0:
+		table = &ctxt.hash
+	case ABIInternal:
+		table = &ctxt.funchash
+	default:
+		panic("unknown ABI")
+	}
+
+	inParallel := ctxt.InParallel
+	once := table.lookupOrCreate(name, abi, inParallel)
 	if init != nil && !once.inited.Load() {
-		ctxt.hashmu.Lock()
-		if !once.inited.Load() {
+		if inParallel {
+			ctxt.hashmu.Lock()
+			if !once.inited.Load() {
+				init(&once.sym)
+				once.inited.Store(true)
+			}
+			ctxt.hashmu.Unlock()
+		} else {
 			init(&once.sym)
 			once.inited.Store(true)
 		}
-		ctxt.hashmu.Unlock()
 	}
 	return &once.sym
 }
@@ -129,29 +240,28 @@ func (ctxt *Link) Lookup(name string) *LSym {
 // If it does not exist, it creates it and
 // passes it to init for one-time initialization.
 func (ctxt *Link) LookupInit(name string, init func(s *LSym)) *LSym {
-	c, _ := ctxt.hash.Load(name)
-	if c == nil {
-		once := &symOnce{
-			sym: LSym{Name: name},
-		}
-		c, _ = ctxt.hash.LoadOrStore(name, once)
-	}
-	once := c.(*symOnce)
+	inParallel := ctxt.InParallel
+	once := ctxt.hash.lookupOrCreate(name, ABI0, inParallel)
 	if init != nil && !once.inited.Load() {
-		// TODO(dmo): some of our init functions modify other fields
-		// in the symbol table. They are only implicitly protected since
-		// we serialize all inits under the hashmu lock.
-		// Consider auditing the functions and have them lock their
-		// concurrent access values explicitly. This would make it possible
-		// to have more than one than one init going at a time (although this might
-		// be a theoretical concern, I have yet to catch this lock actually being waited
-		// on).
-		ctxt.hashmu.Lock()
-		if !once.inited.Load() {
+		if inParallel {
+			// TODO(dmo): some of our init functions modify other fields
+			// in the symbol table. They are only implicitly protected since
+			// we serialize all inits under the hashmu lock.
+			// Consider auditing the functions and have them lock their
+			// concurrent access values explicitly. This would make it possible
+			// to have more than one than one init going at a time (although this might
+			// be a theoretical concern, I have yet to catch this lock actually being waited
+			// on).
+			ctxt.hashmu.Lock()
+			if !once.inited.Load() {
+				init(&once.sym)
+				once.inited.Store(true)
+			}
+			ctxt.hashmu.Unlock()
+		} else {
 			init(&once.sym)
 			once.inited.Store(true)
 		}
-		ctxt.hashmu.Unlock()
 	}
 	return &once.sym
 }

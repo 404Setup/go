@@ -64,6 +64,13 @@ type Builder struct {
 	gccToolIDCache map[string]string         // tool name -> tool ID
 	buildIDCache   map[string]string         // file name -> build ID
 
+	// Persistent compiler workers shared across actions in this Builder.
+	compileWorkers    *toolWorkerPool
+	compileBuildCount int
+
+	// Lazily extracted packed cache files inside WorkDir (guarded by b.id).
+	extractedFiles map[string]string
+
 	// Analysis in go test (see analysis.go).
 	analysis analysisState
 }
@@ -107,6 +114,8 @@ type Action struct {
 	Objdir           string         // directory for intermediate objects
 	Target           string         // goal of the action: the created package or executable
 	built            string         // the actual created package or executable
+	builtPack        string         // pack spec if built output lives in pack cache
+	builtOutputID    cache.OutputID // output ID for lazy materialization of builtPack
 	cachedExecutable string         // the cached executable, if CacheExecutable was set
 	actionID         cache.ActionID // cache ID of action input
 	buildID          string         // build ID of action output
@@ -288,7 +297,7 @@ func NewBuilder(workDir string, getVendorDir func() string) *Builder {
 		if !buildInitStarted {
 			panic("internal error: NewBuilder called before BuildInit")
 		}
-		tmp, err := os.MkdirTemp(cfg.Getenv("GOTMPDIR"), "go-build")
+		tmp, err := os.MkdirTemp(defaultWorkTempDir(), "go-build")
 		if err != nil {
 			base.Fatalf("go: creating work dir: %v", err)
 		}

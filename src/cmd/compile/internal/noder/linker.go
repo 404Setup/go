@@ -7,7 +7,6 @@ package noder
 import (
 	"internal/buildcfg"
 	"internal/pkgbits"
-	"io"
 
 	"cmd/compile/internal/base"
 	"cmd/compile/internal/ir"
@@ -125,7 +124,7 @@ func (l *linker) relocPkg(pr *pkgReader, idx index) index {
 	_ = r.String() // original path
 	w.String(path)
 
-	io.Copy(&w.Data, &r.Data)
+	w.Data.WriteString(r.Rest())
 
 	return w.Flush()
 }
@@ -254,7 +253,7 @@ func (l *linker) exportBody(obj *ir.Name, local bool) {
 func (l *linker) relocCommon(pr *pkgReader, w *pkgbits.Encoder, k pkgbits.SectionKind, idx index) {
 	r := pr.NewDecoderRaw(k, idx)
 	w.Relocs = l.relocAll(pr, r.Relocs)
-	io.Copy(&w.Data, &r.Data)
+	w.Data.WriteString(r.Rest())
 	w.Flush()
 }
 
@@ -299,9 +298,14 @@ func (l *linker) relocFuncExt(w *pkgbits.Encoder, name *ir.Name) {
 
 	if inl := name.Func.Inl; w.Bool(inl != nil) {
 		assert(inl.Cost >= 0 && inl.Cost < inlinePropertiesFlag)
-		w.Len(int(inl.Cost) | inlinePropertiesFlag)
-		w.Bool(inl.CanDelayResults)
-		w.String(inl.Properties)
+		if inl.Properties != "" {
+			w.Len(int(inl.Cost) | inlinePropertiesFlag)
+			w.Bool(inl.CanDelayResults)
+			w.String(inl.Properties)
+		} else {
+			w.Len(int(inl.Cost))
+			w.Bool(inl.CanDelayResults)
+		}
 	}
 
 	w.Sync(pkgbits.SyncEOF)

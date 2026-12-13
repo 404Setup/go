@@ -17,10 +17,15 @@ import (
 //
 // See issues 16741 and 39472.
 func tightenTupleSelectors(f *ssa.Func) {
+	tightenTupleSelectorsChanged(f)
+}
+
+func tightenTupleSelectorsChanged(f *ssa.Func) bool {
 	selectors := make(map[struct {
 		id    ssa.ID
 		which int
 	}]*ssa.Value)
+	changed := false
 	for _, b := range f.Blocks {
 		for _, selector := range b.Values {
 			// Key fields for de-duplication
@@ -55,6 +60,7 @@ func tightenTupleSelectors(f *ssa.Func) {
 			if t := selectors[key]; t != nil {
 				if selector != t {
 					selector.CopyOf(t)
+					changed = true
 				}
 				continue
 			}
@@ -65,6 +71,7 @@ func tightenTupleSelectors(f *ssa.Func) {
 				t := selector.CopyInto(tuple.Block)
 				selector.CopyOf(t)
 				selectors[key] = t
+				changed = true
 				continue
 			}
 
@@ -73,4 +80,5 @@ func tightenTupleSelectors(f *ssa.Func) {
 			selectors[key] = selector
 		}
 	}
+	return changed
 }

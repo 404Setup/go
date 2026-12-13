@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"internal/buildcfg"
 	"os"
+	"runtime/debug"
 )
 
 // The bulk of the linker implementation lives in cmd/link/internal/ld.
@@ -38,6 +39,8 @@ import (
 // via the ld.Arch.Archinit function.
 
 func main() {
+	debug.SetGCPercent(400)
+	debug.SetMemoryLimit(512 << 20)
 	var arch *sys.Arch
 	var theArch ld.Arch
 

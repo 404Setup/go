@@ -14,7 +14,6 @@ import (
 	"math/big"
 	"os"
 	"runtime"
-	"strings"
 )
 
 // A PkgDecoder provides methods for decoding a package's Unified IR
@@ -73,37 +72,51 @@ func NewPkgDecoder(pkgPath, input string) PkgDecoder {
 		pkgPath: pkgPath,
 	}
 
-	// TODO(mdempsky): Implement direct indexing of input string to
-	// avoid copying the position information.
+	off := 0
+	readU32 := func() uint32 {
+		if off+4 > len(input) {
+			panic("pkgbits: unexpected EOF")
+		}
+		v := uint32(input[off]) | uint32(input[off+1])<<8 | uint32(input[off+2])<<16 | uint32(input[off+3])<<24
+		off += 4
+		return v
+	}
 
-	r := strings.NewReader(input)
-
-	var ver uint32
-	assert(binary.Read(r, binary.LittleEndian, &ver) == nil)
-	pr.version = Version(ver)
+	pr.version = Version(readU32())
 
 	if pr.version >= numVersions {
 		panic(fmt.Errorf("cannot decode %q, export data version %d is greater than maximum supported version %d", pkgPath, pr.version, numVersions-1))
 	}
 
 	if pr.version.Has(Flags) {
-		var flags uint32
-		assert(binary.Read(r, binary.LittleEndian, &flags) == nil)
+		flags := readU32()
 		pr.sync = flags&flagSyncMarkers != 0
 	}
 
-	assert(binary.Read(r, binary.LittleEndian, pr.elemEndsEnds[:]) == nil)
+	for i := range pr.elemEndsEnds {
+		pr.elemEndsEnds[i] = readU32()
+	}
 
-	pr.elemEnds = make([]uint32, pr.elemEndsEnds[len(pr.elemEndsEnds)-1])
-	assert(binary.Read(r, binary.LittleEndian, pr.elemEnds[:]) == nil)
+	nElems := pr.elemEndsEnds[len(pr.elemEndsEnds)-1]
+	if uint64(nElems)*4 > uint64(len(input)-off) {
+		panic("pkgbits: unexpected EOF")
+	}
+	pr.elemEnds = make([]uint32, nElems)
+	data := input[off:]
+	for i := range pr.elemEnds {
+		j := i * 4
+		pr.elemEnds[i] = uint32(data[j]) | uint32(data[j+1])<<8 | uint32(data[j+2])<<16 | uint32(data[j+3])<<24
+	}
+	off += 4 * int(nElems)
 
-	pos, err := r.Seek(0, io.SeekCurrent)
-	assert(err == nil)
-
-	pr.elemData = input[pos:]
+	pr.elemData = input[off:]
 
 	const fingerprintSize = 8
-	assert(len(pr.elemData)-fingerprintSize == int(pr.elemEnds[len(pr.elemEnds)-1]))
+	var end uint32
+	if len(pr.elemEnds) > 0 {
+		end = pr.elemEnds[len(pr.elemEnds)-1]
+	}
+	assert(len(pr.elemData)-fingerprintSize == int(end))
 
 	return pr
 }
@@ -192,9 +205,9 @@ func (pr *PkgDecoder) NewDecoderRaw(k SectionKind, idx RelElemIdx) Decoder {
 		common: pr,
 		k:      k,
 		Idx:    idx,
+		data:   pr.DataIdx(k, idx),
 	}
 
-	r.Data.Reset(pr.DataIdx(k, idx))
 	r.Sync(SyncRelocs)
 	r.Relocs = make([]RefTableEntry, r.Len())
 	for i := range r.Relocs {
@@ -210,9 +223,9 @@ func (pr *PkgDecoder) TempDecoderRaw(k SectionKind, idx RelElemIdx) Decoder {
 		common: pr,
 		k:      k,
 		Idx:    idx,
+		data:   pr.DataIdx(k, idx),
 	}
 
-	r.Data.Reset(pr.DataIdx(k, idx))
 	r.Sync(SyncRelocs)
 	l := r.Len()
 	if cap(pr.scratchRelocEnt) >= l {
@@ -235,10 +248,16 @@ type Decoder struct {
 	common *PkgDecoder
 
 	Relocs []RefTableEntry
-	Data   strings.Reader
+	data   string
+	pos    int
 
 	k   SectionKind
 	Idx RelElemIdx
+}
+
+// Rest returns the unread tail of the element bitstream.
+func (r *Decoder) Rest() string {
+	return r.data[r.pos:]
 }
 
 func (r *Decoder) checkErr(err error) {
@@ -248,35 +267,44 @@ func (r *Decoder) checkErr(err error) {
 }
 
 func (r *Decoder) rawUvarint() uint64 {
-	x, err := readUvarint(&r.Data)
-	r.checkErr(err)
-	return x
+	pos := r.pos
+	data := r.data
+	if pos < len(data) {
+		b := data[pos]
+		if b < 0x80 {
+			r.pos = pos + 1
+			return uint64(b)
+		}
+	}
+	return r.rawUvarintSlow()
 }
 
-// readUvarint is a type-specialized copy of encoding/binary.ReadUvarint.
-// This avoids the interface conversion and thus has better escape properties,
-// which flows up the stack.
-func readUvarint(r *strings.Reader) (uint64, error) {
+func (r *Decoder) rawUvarintSlow() uint64 {
 	var x uint64
 	var s uint
+	pos := r.pos
+	data := r.data
 	for i := 0; i < binary.MaxVarintLen64; i++ {
-		b, err := r.ReadByte()
-		if err != nil {
-			if i > 0 && err == io.EOF {
-				err = io.ErrUnexpectedEOF
+		if pos >= len(data) {
+			if i > 0 {
+				r.checkErr(io.ErrUnexpectedEOF)
 			}
-			return x, err
+			r.checkErr(io.EOF)
 		}
+		b := data[pos]
+		pos++
 		if b < 0x80 {
 			if i == binary.MaxVarintLen64-1 && b > 1 {
-				return x, overflow
+				r.checkErr(overflow)
 			}
-			return x | uint64(b)<<s, nil
+			r.pos = pos
+			return x | uint64(b)<<s
 		}
 		x |= uint64(b&0x7f) << s
 		s += 7
 	}
-	return x, overflow
+	r.checkErr(overflow)
+	return 0
 }
 
 var overflow = errors.New("pkgbits: readUvarint overflows a 64-bit integer")
@@ -307,7 +335,7 @@ func (r *Decoder) Sync(mWant SyncMarker) {
 		return
 	}
 
-	pos, _ := r.Data.Seek(0, io.SeekCurrent)
+	pos := r.pos
 	mHave := SyncMarker(r.rawUvarint())
 	writerPCs := make([]int, r.rawUvarint())
 	for i := range writerPCs {
@@ -360,8 +388,13 @@ func (r *Decoder) Sync(mWant SyncMarker) {
 // Bool decodes and returns a bool value from the element bitstream.
 func (r *Decoder) Bool() bool {
 	r.Sync(SyncBool)
-	x, err := r.Data.ReadByte()
-	r.checkErr(err)
+	pos := r.pos
+	data := r.data
+	if pos >= len(data) {
+		r.checkErr(io.EOF)
+	}
+	x := data[pos]
+	r.pos = pos + 1
 	assert(x < 2)
 	return x != 0
 }
@@ -517,3 +550,9 @@ func (pr *PkgDecoder) PeekObj(idx RelElemIdx) (string, string, CodeObj) {
 
 // Version reports the version of the bitstream.
 func (w *Decoder) Version() Version { return w.common.version }
+
+// ResetScratch resets mutable scratch state and sets pkgPath on a copied PkgDecoder.
+func (pr *PkgDecoder) ResetScratch(pkgPath string) {
+	pr.pkgPath = pkgPath
+	pr.scratchRelocEnt = nil
+}

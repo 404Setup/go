@@ -12,7 +12,7 @@ import (
 	"io"
 	"math/big"
 	"runtime"
-	"strings"
+	"unsafe"
 )
 
 // A PkgEncoder provides methods for encoding a package's Unified IR
@@ -28,6 +28,9 @@ type PkgEncoder struct {
 	// the RelocString section, to allow deduplication. That is,
 	// elems[RelocString][stringsIdx[s]] == s (if present).
 	stringsIdx map[string]RelElemIdx
+
+	// bufPool recycles temporary Data buffers across flushed Encoders.
+	bufPool [][]byte
 
 	// syncFrames is the number of frames to write at each sync
 	// marker. A negative value means sync markers are omitted.
@@ -47,8 +50,23 @@ func (pw *PkgEncoder) SyncMarkers() bool { return pw.syncFrames >= 0 }
 func NewPkgEncoder(version Version, syncFrames int) PkgEncoder {
 	return PkgEncoder{
 		version:    version,
-		stringsIdx: make(map[string]RelElemIdx),
+		stringsIdx: make(map[string]RelElemIdx, 64),
 		syncFrames: syncFrames,
+	}
+}
+
+func (pw *PkgEncoder) getBuf() []byte {
+	if n := len(pw.bufPool); n > 0 {
+		b := pw.bufPool[n-1]
+		pw.bufPool = pw.bufPool[:n-1]
+		return b[:0]
+	}
+	return nil
+}
+
+func (pw *PkgEncoder) putBuf(b []byte) {
+	if c := cap(b); c >= 64 && c <= 64<<10 && len(pw.bufPool) < 128 {
+		pw.bufPool = append(pw.bufPool, b[:0])
 	}
 }
 
@@ -56,10 +74,23 @@ func NewPkgEncoder(version Version, syncFrames int) PkgEncoder {
 // package fingerprint.
 func (pw *PkgEncoder) DumpTo(out0 io.Writer) (fingerprint [8]byte) {
 	h := sha256.New()
-	out := io.MultiWriter(out0, h)
+	var buf [4096]byte
+	n := 0
 
+	flushBuf := func() {
+		if n > 0 {
+			h.Write(buf[:n])
+			_, err := out0.Write(buf[:n])
+			assert(err == nil)
+			n = 0
+		}
+	}
 	writeUint32 := func(x uint32) {
-		assert(binary.Write(out, binary.LittleEndian, x) == nil)
+		if n+4 > len(buf) {
+			flushBuf()
+		}
+		binary.LittleEndian.PutUint32(buf[n:], x)
+		n += 4
 	}
 
 	writeUint32(uint32(pw.version))
@@ -90,11 +121,17 @@ func (pw *PkgEncoder) DumpTo(out0 io.Writer) (fingerprint [8]byte) {
 			writeUint32(sum)
 		}
 	}
+	flushBuf()
 
 	// Write elemData.
 	for _, elems := range &pw.elems {
 		for _, elem := range elems {
-			_, err := io.WriteString(out, elem)
+			if len(elem) == 0 {
+				continue
+			}
+			_, err := io.WriteString(h, elem)
+			assert(err == nil)
+			_, err = io.WriteString(out0, elem)
 			assert(err == nil)
 		}
 	}
@@ -138,10 +175,15 @@ func (pw *PkgEncoder) NewEncoderRaw(k SectionKind) *Encoder {
 	idx := RelElemIdx(len(pw.elems[k]))
 	pw.elems[k] = append(pw.elems[k], "") // placeholder
 
+	var data bytes.Buffer
+	if b := pw.getBuf(); b != nil {
+		data = *bytes.NewBuffer(b)
+	}
 	return &Encoder{
-		p:   pw,
-		k:   k,
-		Idx: idx,
+		p:    pw,
+		Data: data,
+		k:    k,
+		Idx:  idx,
 	}
 }
 
@@ -162,11 +204,7 @@ type Encoder struct {
 
 // Flush finalizes the element's bitstream and returns its [RelElemIdx].
 func (w *Encoder) Flush() RelElemIdx {
-	var sb strings.Builder
-
-	// Backup the data so we write the relocations at the front.
-	var tmp bytes.Buffer
-	io.Copy(&tmp, &w.Data)
+	bodyLen := w.Data.Len()
 
 	// TODO(mdempsky): Consider writing these out separately so they're
 	// easier to strip, along with function bodies, so that we can prune
@@ -183,9 +221,19 @@ func (w *Encoder) Flush() RelElemIdx {
 		w.Len(int(rEnt.Idx))
 	}
 
-	io.Copy(&sb, &w.Data)
-	io.Copy(&sb, &tmp)
-	w.p.elems[w.k][w.Idx] = sb.String()
+	all := w.Data.Bytes()
+	if len(all) == 0 {
+		w.p.putBuf(all)
+		w.p.elems[w.k][w.Idx] = ""
+		return w.Idx
+	}
+	hdr := all[bodyLen:]
+	out := make([]byte, len(all))
+	copy(out, hdr)
+	copy(out[len(hdr):], all[:bodyLen])
+	w.p.elems[w.k][w.Idx] = unsafe.String(&out[0], len(out))
+	w.p.putBuf(all)
+	w.Data = bytes.Buffer{}
 
 	return w.Idx
 }
@@ -197,6 +245,10 @@ func (w *Encoder) checkErr(err error) {
 }
 
 func (w *Encoder) rawUvarint(x uint64) {
+	if x < 0x80 {
+		w.checkErr(w.Data.WriteByte(byte(x)))
+		return
+	}
 	var buf [binary.MaxVarintLen64]byte
 	n := binary.PutUvarint(buf[:], x)
 	_, err := w.Data.Write(buf[:n])
@@ -219,13 +271,25 @@ func (w *Encoder) rawReloc(k SectionKind, idx RelElemIdx) int {
 		if i, ok := w.RelocMap[e]; ok {
 			return int(i)
 		}
-	} else {
-		w.RelocMap = make(map[RefTableEntry]uint32)
+		i := len(w.Relocs)
+		w.RelocMap[e] = uint32(i)
+		w.Relocs = append(w.Relocs, e)
+		return i
 	}
-
+	for i, prev := range w.Relocs {
+		if prev == e {
+			return i
+		}
+	}
 	i := len(w.Relocs)
-	w.RelocMap[e] = uint32(i)
 	w.Relocs = append(w.Relocs, e)
+	if len(w.Relocs) >= 12 {
+		m := make(map[RefTableEntry]uint32, len(w.Relocs)*2)
+		for idx, prev := range w.Relocs {
+			m[prev] = uint32(idx)
+		}
+		w.RelocMap = m
+	}
 	return i
 }
 

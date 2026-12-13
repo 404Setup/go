@@ -49,8 +49,21 @@ type intrinsicBuildConfig struct {
 
 type intrinsicBuilders map[intrinsicKey]intrinsicBuilder
 
+type intrinsicCacheKey struct {
+	arch *sys.Arch
+	cfg  intrinsicBuildConfig
+}
+
+var (
+	intrinsicTargetArch *sys.Arch
+	cachedIntrinsics    = map[intrinsicCacheKey]intrinsicBuilders{}
+)
+
 // add adds the intrinsic builder b for pkg.fn for the given architecture.
 func (ib intrinsicBuilders) add(arch *sys.Arch, pkg, fn string, b intrinsicBuilder) {
+	if intrinsicTargetArch != nil && arch != intrinsicTargetArch {
+		return
+	}
 	if _, found := ib[intrinsicKey{arch, pkg, fn}]; found {
 		panic(fmt.Sprintf("intrinsic already exists for %v.%v on %v", pkg, fn, arch.Name))
 	}
@@ -60,12 +73,21 @@ func (ib intrinsicBuilders) add(arch *sys.Arch, pkg, fn string, b intrinsicBuild
 // addForArchs adds the intrinsic builder b for pkg.fn for the given architectures.
 func (ib intrinsicBuilders) addForArchs(pkg, fn string, b intrinsicBuilder, archs ...*sys.Arch) {
 	for _, arch := range archs {
+		if intrinsicTargetArch != nil && arch != intrinsicTargetArch {
+			continue
+		}
 		ib.add(arch, pkg, fn, b)
 	}
 }
 
 // addForFamilies does the same as addForArchs but operates on architecture families.
 func (ib intrinsicBuilders) addForFamilies(pkg, fn string, b intrinsicBuilder, archFamilies ...sys.ArchFamily) {
+	if intrinsicTargetArch != nil {
+		if intrinsicTargetArch.InFamily(archFamilies...) {
+			intrinsics.add(intrinsicTargetArch, pkg, fn, b)
+		}
+		return
+	}
 	for _, arch := range sys.Archs {
 		if arch.InFamily(archFamilies...) {
 			intrinsics.add(arch, pkg, fn, b)
@@ -78,6 +100,17 @@ func (ib intrinsicBuilders) addForFamilies(pkg, fn string, b intrinsicBuilder, a
 func (ib intrinsicBuilders) alias(pkg, fn, targetPkg, targetFn string, archs ...*sys.Arch) {
 	// TODO(jsing): Consider making this work even if the alias is added
 	// before the intrinsic.
+	if intrinsicTargetArch != nil {
+		for _, arch := range archs {
+			if arch == intrinsicTargetArch {
+				if b := intrinsics.lookup(arch, targetPkg, targetFn); b != nil {
+					intrinsics.add(arch, pkg, fn, b)
+				}
+				return
+			}
+		}
+		return
+	}
 	aliased := false
 	for _, arch := range archs {
 		if b := intrinsics.lookup(arch, targetPkg, targetFn); b != nil {
@@ -96,7 +129,11 @@ func (ib intrinsicBuilders) lookup(arch *sys.Arch, pkg, fn string) intrinsicBuil
 }
 
 func initIntrinsics(cfg *intrinsicBuildConfig) {
+	var targetArch *sys.Arch
 	if cfg == nil {
+		if Arch.LinkArch != nil {
+			targetArch = Arch.LinkArch.Arch
+		}
 		cfg = &intrinsicBuildConfig{
 			instrumenting: base.Flag.Cfg.Instrumenting,
 			go386:         buildcfg.GO386,
@@ -108,8 +145,19 @@ func initIntrinsics(cfg *intrinsicBuildConfig) {
 			goppc64:       buildcfg.GOPPC64,
 			goriscv64:     buildcfg.GORISCV64,
 		}
+		if cached := cachedIntrinsics[intrinsicCacheKey{targetArch, *cfg}]; cached != nil {
+			intrinsics = cached
+			return
+		}
 	}
+	intrinsicTargetArch = targetArch
+	defer func() {
+		intrinsicTargetArch = nil
+	}()
 	intrinsics = intrinsicBuilders{}
+	if targetArch != nil {
+		cachedIntrinsics[intrinsicCacheKey{targetArch, *cfg}] = intrinsics
+	}
 
 	var p4 []*sys.Arch
 	var p8 []*sys.Arch

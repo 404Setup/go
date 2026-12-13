@@ -49,12 +49,18 @@ type Func struct {
 
 	MaxCPUFeatures CPUfeatures // union of all the CPU features in all the blocks.
 
-	Scheduled   bool  // Values in Blocks are in final order
-	Laidout     bool  // Blocks are ordered
-	NoSplit     bool  // true if function is marked as nosplit.  Used by schedule check pass.
-	dumpFileSeq uint8 // the sequence numbers of dump file. (%s_%02d__%s.dump", funcname, dumpFileSeq, phaseName)
-	IsPgoHot    bool
-	DeferReturn *Block // avoid creating more than one deferreturn if there's multiple calls to deferproc-etc.
+	Scheduled          bool  // Values in Blocks are in final order
+	Laidout            bool  // Blocks are ordered
+	NoSplit            bool  // true if function is marked as nosplit.  Used by schedule check pass.
+	MayHaveIntDiv      bool  // true if an integer OpDiv* value was created in f
+	MayHaveNilCheck    bool  // true if an OpNilCheck value was created in f
+	MayHaveBoundsCheck bool  // true if an OpIsInBounds or OpIsSliceInBounds value was created in f
+	MayHaveLocalAddr   bool  // true if an OpLocalAddr/OpAddr/OpVarDef/OpVarLive value was created in f
+	MayHaveStore       bool  // true if an OpStore/OpMove/OpZero value was created in f
+	MayHaveOr          bool  // true if an OpOr16/OpOr32/OpOr64 value was created in f
+	dumpFileSeq        uint8 // the sequence numbers of dump file. (%s_%02d__%s.dump", funcname, dumpFileSeq, phaseName)
+	IsPgoHot      bool
+	DeferReturn   *Block // avoid creating more than one deferreturn if there's multiple calls to deferproc-etc.
 
 	// when register allocation is done, maps value ids to locations
 	RegAlloc []Location
@@ -144,10 +150,8 @@ func (c *Config) NewFunc(fe Frontend, cache *Cache) *Func {
 		Config: c,
 		Cache:  cache,
 
-		NamedValues:          make(map[LocalSlot][]*Value),
-		CanonicalLocalSlots:  make(map[LocalSlot]*LocalSlot),
-		CanonicalLocalSplits: make(map[LocalSlotSplitKey]*LocalSlot),
-		OwnAux:               &AuxCall{},
+		NamedValues: make(map[LocalSlot][]*Value),
+		OwnAux:      &AuxCall{},
 	}
 }
 
@@ -231,6 +235,9 @@ func (f *Func) RetPoset(po *Poset) {
 func (f *Func) LocalSlotAddr(slot LocalSlot) *LocalSlot {
 	a, ok := f.CanonicalLocalSlots[slot]
 	if !ok {
+		if f.CanonicalLocalSlots == nil {
+			f.CanonicalLocalSlots = make(map[LocalSlot]*LocalSlot, 4)
+		}
 		a = new(LocalSlot)
 		*a = slot // don't escape slot
 		f.CanonicalLocalSlots[slot] = a
@@ -316,12 +323,26 @@ func (f *Func) SplitSlot(name *LocalSlot, sfx string, offset int64, t *types.Typ
 	if als, ok := f.CanonicalLocalSplits[lssk]; ok {
 		return als
 	}
+	if f.CanonicalLocalSplits == nil {
+		f.CanonicalLocalSplits = make(map[LocalSlotSplitKey]*LocalSlot, 4)
+	}
 	// Note: the _ field may appear several times.  But
 	// have no fear, identically-named but distinct Autos are
 	// ok, albeit maybe confusing for a debugger.
 	ls := f.Fe.SplitSlot(name, sfx, offset, t)
 	f.CanonicalLocalSplits[lssk] = &ls
 	return &ls
+}
+
+func isIntDivOp(op ssaop.Op) bool {
+	switch op {
+	case ssaop.OpDiv8, ssaop.OpDiv8u,
+		ssaop.OpDiv16, ssaop.OpDiv16u,
+		ssaop.OpDiv32, ssaop.OpDiv32u,
+		ssaop.OpDiv64, ssaop.OpDiv64u:
+		return true
+	}
+	return false
 }
 
 // NewValue allocates a new Value with the given fields and places it at the end of b.Values.
@@ -341,6 +362,24 @@ func (f *Func) NewValue(op ssaop.Op, t *types.Type, b *Block, pos src.XPos) *Val
 		}
 	}
 	v.Op = op
+	if isIntDivOp(op) {
+		f.MayHaveIntDiv = true
+	}
+	if ssaop.OpcodeTable[op].NilCheck {
+		f.MayHaveNilCheck = true
+	}
+	switch op {
+	case ssaop.OpNilCheck, ssaop.OpIsNonNil:
+		f.MayHaveNilCheck = true
+	case ssaop.OpIsInBounds, ssaop.OpIsSliceInBounds:
+		f.MayHaveBoundsCheck = true
+	case ssaop.OpLocalAddr, ssaop.OpAddr, ssaop.OpVarDef, ssaop.OpVarLive:
+		f.MayHaveLocalAddr = true
+	case ssaop.OpStore, ssaop.OpMove, ssaop.OpZero:
+		f.MayHaveStore = true
+	case ssaop.OpOr16, ssaop.OpOr32, ssaop.OpOr64:
+		f.MayHaveOr = true
+	}
 	v.Type = t
 	v.Block = b
 	if NotStmtBoundary(op) {
@@ -371,6 +410,24 @@ func (f *Func) NewValueNoBlock(op ssaop.Op, t *types.Type, pos src.XPos) *Value 
 		}
 	}
 	v.Op = op
+	if isIntDivOp(op) {
+		f.MayHaveIntDiv = true
+	}
+	if ssaop.OpcodeTable[op].NilCheck {
+		f.MayHaveNilCheck = true
+	}
+	switch op {
+	case ssaop.OpNilCheck, ssaop.OpIsNonNil:
+		f.MayHaveNilCheck = true
+	case ssaop.OpIsInBounds, ssaop.OpIsSliceInBounds:
+		f.MayHaveBoundsCheck = true
+	case ssaop.OpLocalAddr, ssaop.OpAddr, ssaop.OpVarDef, ssaop.OpVarLive:
+		f.MayHaveLocalAddr = true
+	case ssaop.OpStore, ssaop.OpMove, ssaop.OpZero:
+		f.MayHaveStore = true
+	case ssaop.OpOr16, ssaop.OpOr32, ssaop.OpOr64:
+		f.MayHaveOr = true
+	}
 	v.Type = t
 	v.Block = nil // caller must fix this.
 	if NotStmtBoundary(op) {

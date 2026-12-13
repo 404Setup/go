@@ -32,11 +32,12 @@ type HTMLWriter interface {
 }
 
 type Pass struct {
-	Name     string
-	Fn       func(*Func)
-	Required bool
-	Disabled bool
-	Time     bool             // report time to run pass
+	Name            string
+	Fn              func(*Func)
+	Required        bool
+	Disabled        bool
+	SingleBlockSkip bool
+	Time            bool             // report time to run pass
 	Mem      bool             // report mem stats to run pass
 	Stats    int              // pass reports own "stats" (e.g., branches removed)
 	Debug    int              // pass performs some debugging. =1 should be in error-testing-friendly Warnl format.

@@ -25,7 +25,8 @@ type Cache struct {
 	scrPoset []*Poset // scratch poset to be reused
 
 	// Reusable regalloc state.
-	RegallocValues []ValState
+	RegallocValues  []ValState
+	RegallocScratch any // *ssacompile.regAllocState
 
 	ValueToProgAfter []*obj.Prog
 	DebugState       DebugState

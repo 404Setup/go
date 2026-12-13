@@ -17,6 +17,9 @@ import (
 // nilcheckelim eliminates unnecessary nil checks.
 // runs on machine-independent code.
 func nilcheckelim(f *ssa.Func) {
+	if !f.MayHaveNilCheck {
+		return
+	}
 	// A nil check is redundant if the same nil check was successful in a
 	// dominating block. The efficacy of this pass depends heavily on the
 	// efficacy of the cse pass.
@@ -201,6 +204,9 @@ var faultOnLoad = buildcfg.GOOS != "aix"
 // nilcheckelim2 eliminates unnecessary nil checks.
 // Runs after lowering and scheduling.
 func nilcheckelim2(f *ssa.Func) {
+	if !f.MayHaveNilCheck {
+		return
+	}
 	unnecessary := f.NewSparseMap(f.NumValues()) // map from pointer that will be dereferenced to index of dereferencing value in b.Values[]
 	defer f.RetSparseMap(unnecessary)
 

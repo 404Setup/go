@@ -320,9 +320,6 @@ func (ft *factsTable) newLimit(v *ssa.Value, newLim ssa.Limit) {
 		return
 	}
 	ft.recurseCheck[v.ID] = true
-	defer func() {
-		ft.recurseCheck[v.ID] = false
-	}()
 
 	// Record undo information.
 	ft.limitStack = append(ft.limitStack, limitFact{v.ID, oldLim})
@@ -482,6 +479,7 @@ func (ft *factsTable) newLimit(v *ssa.Value, newLim ssa.Limit) {
 			}
 		}
 	}
+	ft.recurseCheck[v.ID] = false
 }
 
 func (ft *factsTable) addOrdering(v, w *ssa.Value, d domain, r relation) {
@@ -1229,7 +1227,37 @@ func getSliceInfo(vp *ssa.Value) (inf sliceInfo) {
 // block, and then separately asserts the block's branch condition and
 // its negation. If either leads to a contradiction, it can trim that
 // successor.
+func proveHasWorkSingleBlock(b *ssa.Block) bool {
+	for _, v := range b.Values {
+		switch v.Op {
+		case ssaop.OpIsInBounds, ssaop.OpIsSliceInBounds, ssaop.OpNilCheck, ssaop.OpIsNonNil,
+			ssaop.OpCondSelect,
+			ssaop.OpDiv64, ssaop.OpDiv64u, ssaop.OpDiv32, ssaop.OpDiv32u, ssaop.OpDiv16, ssaop.OpDiv16u, ssaop.OpDiv8, ssaop.OpDiv8u,
+			ssaop.OpMod64, ssaop.OpMod64u, ssaop.OpMod32, ssaop.OpMod32u, ssaop.OpMod16, ssaop.OpMod16u, ssaop.OpMod8, ssaop.OpMod8u,
+			ssaop.OpLsh64x64, ssaop.OpLsh64x32, ssaop.OpLsh64x16, ssaop.OpLsh64x8,
+			ssaop.OpLsh32x64, ssaop.OpLsh32x32, ssaop.OpLsh32x16, ssaop.OpLsh32x8,
+			ssaop.OpLsh16x64, ssaop.OpLsh16x32, ssaop.OpLsh16x16, ssaop.OpLsh16x8,
+			ssaop.OpLsh8x64, ssaop.OpLsh8x32, ssaop.OpLsh8x16, ssaop.OpLsh8x8,
+			ssaop.OpRsh64x64, ssaop.OpRsh64x32, ssaop.OpRsh64x16, ssaop.OpRsh64x8,
+			ssaop.OpRsh64Ux64, ssaop.OpRsh64Ux32, ssaop.OpRsh64Ux16, ssaop.OpRsh64Ux8,
+			ssaop.OpRsh32x64, ssaop.OpRsh32x32, ssaop.OpRsh32x16, ssaop.OpRsh32x8,
+			ssaop.OpRsh32Ux64, ssaop.OpRsh32Ux32, ssaop.OpRsh32Ux16, ssaop.OpRsh32Ux8,
+			ssaop.OpRsh16x64, ssaop.OpRsh16x32, ssaop.OpRsh16x16, ssaop.OpRsh16x8,
+			ssaop.OpRsh16Ux64, ssaop.OpRsh16Ux32, ssaop.OpRsh16Ux16, ssaop.OpRsh16Ux8,
+			ssaop.OpRsh8x64, ssaop.OpRsh8x32, ssaop.OpRsh8x16, ssaop.OpRsh8x8,
+			ssaop.OpRsh8Ux64, ssaop.OpRsh8Ux32, ssaop.OpRsh8Ux16, ssaop.OpRsh8Ux8,
+			ssaop.OpCtz64, ssaop.OpCtz32, ssaop.OpCtz16, ssaop.OpCtz8,
+			ssaop.OpBitLen64, ssaop.OpBitLen32, ssaop.OpBitLen16, ssaop.OpBitLen8:
+			return true
+		}
+	}
+	return false
+}
+
 func prove(f *ssa.Func) {
+	if len(f.Blocks) <= 1 && (len(f.Blocks) == 0 || (len(f.Entry.Succs) == 0 && !proveHasWorkSingleBlock(f.Entry))) {
+		return
+	}
 	// Find induction variables.
 	ivs := findIndVar(f)
 	var indVars map[*ssa.Block][]indVar

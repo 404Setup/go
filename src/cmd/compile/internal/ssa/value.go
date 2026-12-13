@@ -463,6 +463,27 @@ func (v *Value) Reset(op ssaop.Op) {
 		v.Block.Func.UnCache(v)
 	}
 	v.Op = op
+	if v.Block != nil && v.Block.Func != nil {
+		f := v.Block.Func
+		if isIntDivOp(op) {
+			f.MayHaveIntDiv = true
+		}
+		if ssaop.OpcodeTable[op].NilCheck {
+			f.MayHaveNilCheck = true
+		}
+		switch op {
+		case ssaop.OpNilCheck, ssaop.OpIsNonNil:
+			f.MayHaveNilCheck = true
+		case ssaop.OpIsInBounds, ssaop.OpIsSliceInBounds:
+			f.MayHaveBoundsCheck = true
+		case ssaop.OpLocalAddr, ssaop.OpAddr, ssaop.OpVarDef, ssaop.OpVarLive:
+			f.MayHaveLocalAddr = true
+		case ssaop.OpStore, ssaop.OpMove, ssaop.OpZero:
+			f.MayHaveStore = true
+		case ssaop.OpOr16, ssaop.OpOr32, ssaop.OpOr64:
+			f.MayHaveOr = true
+		}
+	}
 	v.ResetArgs()
 	v.AuxInt = 0
 	v.Aux = nil

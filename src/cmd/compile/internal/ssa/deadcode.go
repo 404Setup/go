@@ -98,7 +98,8 @@ func LiveValues(f *Func, reachable []bool) (live []bool, liveOrderStmts []*Value
 func ReachableBlocks(f *Func) []bool {
 	reachable := make([]bool, f.NumBlocks())
 	reachable[f.Entry.ID] = true
-	p := make([]*Block, 0, 64) // stack-like worklist
+	var stack [64]*Block
+	p := stack[:0] // stack-like worklist
 	p = append(p, f.Entry)
 	for len(p) > 0 {
 		// Pop a reachable block

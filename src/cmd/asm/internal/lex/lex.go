@@ -12,6 +12,7 @@ import (
 	"strings"
 	"text/scanner"
 
+	"cmd/asm/internal/flags"
 	"cmd/internal/src"
 )
 
@@ -64,7 +65,8 @@ func NewLexer(name string) TokenReader {
 	input := NewInput(name)
 	fd, err := os.Open(name)
 	if err != nil {
-		log.Fatalf("%s\n", err)
+		log.Printf("%s\n", err)
+		flags.Exit(1)
 	}
 	input.Push(NewTokenizer(name, fd, fd))
 	return input

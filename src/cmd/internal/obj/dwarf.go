@@ -51,7 +51,8 @@ func (ctxt *Link) generateDebugLinesSymbol(s, lines *LSym) {
 	var lastpc int64 // last PC written to line table, not last PC in func
 	fileIndex := 1
 	prologue, wrotePrologue := false, false
-	// Walk the progs, generating the DWARF table.
+	// Walk the progs, generating the DWARF table directly into lines.P.
+	buf := lines.P
 	for p := s.Func().Text; p != nil; p = p.Link {
 		prologue = prologue || (p.Pos.Xlogue() == src.PosPrologueEnd)
 		// If we're not at a real instruction, keep looping!
@@ -65,18 +66,18 @@ func (ctxt *Link) generateDebugLinesSymbol(s, lines *LSym) {
 		// Output debug info.
 		wrote := false
 		if newFileIndex != fileIndex {
-			dctxt.AddUint8(lines, dwarf.DW_LNS_set_file)
-			dwarf.Uleb128put(dctxt, lines, int64(newFileIndex))
+			buf = append(buf, dwarf.DW_LNS_set_file)
+			buf = appendUleb128(buf, uint64(newFileIndex))
 			fileIndex = newFileIndex
 			wrote = true
 		}
 		if prologue && !wrotePrologue {
-			dctxt.AddUint8(lines, uint8(dwarf.DW_LNS_set_prologue_end))
+			buf = append(buf, uint8(dwarf.DW_LNS_set_prologue_end))
 			wrotePrologue = true
 			wrote = true
 		}
 		if stmt != newStmt {
-			dctxt.AddUint8(lines, uint8(dwarf.DW_LNS_negate_stmt))
+			buf = append(buf, uint8(dwarf.DW_LNS_negate_stmt))
 			stmt = newStmt
 			wrote = true
 		}
@@ -84,7 +85,7 @@ func (ctxt *Link) generateDebugLinesSymbol(s, lines *LSym) {
 		if line != int64(newLine) || wrote {
 			pcdelta := p.Pc - pc
 			lastpc = p.Pc
-			putpclcdelta(ctxt, dctxt, lines, uint64(pcdelta), int64(newLine)-line)
+			buf = putpclcdelta(ctxt, buf, uint64(pcdelta), int64(newLine)-line)
 			line, pc = int64(newLine), p.Pc
 		}
 	}
@@ -105,14 +106,44 @@ func (ctxt *Link) generateDebugLinesSymbol(s, lines *LSym) {
 	// GDB will assign a line number of zero the last row in the line
 	// table, which we don't want.
 	lastlen := uint64(s.Size - (lastpc - s.Func().Text.Pc))
-	dctxt.AddUint8(lines, dwarf.DW_LNS_advance_pc)
-	dwarf.Uleb128put(dctxt, lines, int64(lastlen))
-	dctxt.AddUint8(lines, 0) // start extended opcode
-	dwarf.Uleb128put(dctxt, lines, 1)
-	dctxt.AddUint8(lines, dwarf.DW_LNE_end_sequence)
+	buf = append(buf, dwarf.DW_LNS_advance_pc)
+	buf = appendUleb128(buf, lastlen)
+	buf = append(buf, 0) // start extended opcode
+	buf = appendUleb128(buf, 1)
+	buf = append(buf, dwarf.DW_LNE_end_sequence)
+	lines.P = buf
+	lines.Size = int64(len(buf))
 }
 
-func putpclcdelta(linkctxt *Link, dctxt dwCtxt, s *LSym, deltaPC uint64, deltaLC int64) {
+func appendUleb128(b []byte, v uint64) []byte {
+	for {
+		c := uint8(v & 0x7f)
+		v >>= 7
+		if v != 0 {
+			c |= 0x80
+		}
+		b = append(b, c)
+		if v == 0 {
+			return b
+		}
+	}
+}
+
+func appendSleb128(b []byte, v int64) []byte {
+	for {
+		c := uint8(v & 0x7f)
+		s := uint8(v & 0x40)
+		v >>= 7
+		if (v != -1 || s == 0) && (v != 0 || s != 0) {
+			c |= 0x80
+			b = append(b, c)
+			continue
+		}
+		return append(b, c)
+	}
+}
+
+func putpclcdelta(linkctxt *Link, buf []byte, deltaPC uint64, deltaLC int64) []byte {
 	// Choose a special opcode that minimizes the number of bytes needed to
 	// encode the remaining PC delta and LC delta.
 	var opcode int64
@@ -182,24 +213,25 @@ func putpclcdelta(linkctxt *Link, dctxt dwCtxt, s *LSym, deltaPC uint64, deltaLC
 			if opcode < OPCODE_BASE {
 				panic(fmt.Sprintf("produced invalid special opcode %d", opcode))
 			}
-			dctxt.AddUint8(s, dwarf.DW_LNS_const_add_pc)
+			buf = append(buf, dwarf.DW_LNS_const_add_pc)
 		} else if (1<<14) <= deltaPC && deltaPC < (1<<16) {
-			dctxt.AddUint8(s, dwarf.DW_LNS_fixed_advance_pc)
-			dctxt.AddUint16(s, uint16(deltaPC))
+			var b [2]byte
+			linkctxt.Arch.ByteOrder.PutUint16(b[:], uint16(deltaPC))
+			buf = append(buf, dwarf.DW_LNS_fixed_advance_pc, b[0], b[1])
 		} else {
-			dctxt.AddUint8(s, dwarf.DW_LNS_advance_pc)
-			dwarf.Uleb128put(dctxt, s, int64(deltaPC))
+			buf = append(buf, dwarf.DW_LNS_advance_pc)
+			buf = appendUleb128(buf, deltaPC)
 		}
 	}
 
 	// Encode deltaLC.
 	if deltaLC != 0 {
-		dctxt.AddUint8(s, dwarf.DW_LNS_advance_line)
-		dwarf.Sleb128put(dctxt, s, deltaLC)
+		buf = append(buf, dwarf.DW_LNS_advance_line)
+		buf = appendSleb128(buf, deltaLC)
 	}
 
 	// Output the special opcode.
-	dctxt.AddUint8(s, uint8(opcode))
+	return append(buf, uint8(opcode))
 }
 
 // implement dwarf.Context

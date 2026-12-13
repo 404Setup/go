@@ -55,6 +55,11 @@ func main() {
 		os.Exit(2)
 	}
 
+	if len(os.Args) == 2 && os.Args[1] == "-worker" {
+		gc.RunWorker(archInit)
+		return
+	}
+
 	gc.Main(archInit)
 	base.Exit(0)
 }

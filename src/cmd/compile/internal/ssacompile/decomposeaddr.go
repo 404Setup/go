@@ -131,6 +131,9 @@ func zeroValueForType(f *ssa.Func, t *types.Type) *ssa.Value {
 // (structs and arrays) accessed via OffPtr
 // into separate scalar variables, allowing mem2reg to promote them.
 func decomposeAddr(f *ssa.Func) {
+	if !f.MayHaveLocalAddr {
+		return
+	}
 	// Get demographics up front: for a function with no candidate
 	// LocalAddr (the common case) this allocates nothing and the pass
 	// exits before setting up any of its machinery below.

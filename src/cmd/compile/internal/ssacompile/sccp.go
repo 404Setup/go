@@ -5,6 +5,8 @@
 package ssacompile
 
 import (
+	"sync"
+
 	"cmd/compile/internal/ssa"
 	blockpkg "cmd/compile/internal/ssa/block"
 	"cmd/compile/internal/ssa/rewrite/generic"
@@ -55,48 +57,141 @@ type lattice struct {
 }
 
 type worklist struct {
-	f            *ssa.Func                   // the target function to be optimized out
-	edges        []ssa.Edge                  // propagate constant facts through edges
-	inUses       *ssa.SparseSet              // IDs already in uses, for duplicate check
-	uses         []*ssa.Value                // re-visiting set
-	visited      map[ssa.Edge]bool           // visited edges
-	latticeCells map[*ssa.Value]lattice      // constant lattices
-	defUse       map[*ssa.Value][]*ssa.Value // def-use chains for some values
-	defBlock     map[*ssa.Value][]*ssa.Block // use blocks of def
-	visitedBlock []bool                      // visited block
+	f                *ssa.Func         // the target function to be optimized out
+	edges            []ssa.Edge        // propagate constant facts through edges
+	edgeHead         int               // read cursor into edges
+	inUses           *ssa.SparseSet    // IDs already in uses, for duplicate check
+	uses             []*ssa.Value      // re-visiting set
+	useHead          int               // read cursor into uses
+	visitedEdgeMask  []uint64          // bitmask of visited incoming edge indices (I < 64) per block ID
+	visitedEdgeExtra map[ssa.Edge]bool // fallback for blocks with >= 64 predecessors
+	latticeCells     []lattice         // constant lattices indexed by Value.ID
+	defUse           [][]*ssa.Value    // def-use chains indexed by Value.ID
+	defBlock         [][]*ssa.Block    // use blocks of def indexed by Value.ID
+	visitedBlock     []bool            // visited block
+	touchedDefUse    []ssa.ID
+	touchedDefBlock  []ssa.ID
+}
+
+var sccpWorkPool sync.Pool
+
+func acquireSCCPWorklist(f *ssa.Func, nv, nb int) *worklist {
+	t, _ := sccpWorkPool.Get().(*worklist)
+	if t == nil {
+		t = &worklist{}
+	}
+	t.f = f
+	t.edgeHead = 0
+	t.useHead = 0
+	if cap(t.edges) < nb {
+		t.edges = make([]ssa.Edge, 1, nb)
+	} else {
+		t.edges = t.edges[:1]
+	}
+	t.edges[0] = ssa.Edge{B: f.Entry, I: 0}
+	t.uses = t.uses[:0]
+	if cap(t.visitedEdgeMask) < nb {
+		t.visitedEdgeMask = make([]uint64, nb)
+	} else {
+		t.visitedEdgeMask = t.visitedEdgeMask[:nb]
+		clear(t.visitedEdgeMask)
+	}
+	if len(t.visitedEdgeExtra) > 0 {
+		clear(t.visitedEdgeExtra)
+	}
+	if cap(t.latticeCells) < nv {
+		t.latticeCells = make([]lattice, nv)
+	} else {
+		t.latticeCells = t.latticeCells[:nv]
+		clear(t.latticeCells)
+	}
+	if cap(t.defUse) < nv {
+		t.defUse = make([][]*ssa.Value, nv)
+	} else {
+		t.defUse = t.defUse[:nv]
+	}
+	if cap(t.defBlock) < nv {
+		t.defBlock = make([][]*ssa.Block, nv)
+	} else {
+		t.defBlock = t.defBlock[:nv]
+	}
+	t.touchedDefUse = t.touchedDefUse[:0]
+	t.touchedDefBlock = t.touchedDefBlock[:0]
+	t.visitedBlock = f.Cache.AllocBoolSlice(nb)
+	t.inUses = f.NewSparseSet(nv)
+	return t
+}
+
+func releaseSCCPWorklist(t *worklist) {
+	f := t.f
+	for _, id := range t.touchedDefUse {
+		du := t.defUse[id]
+		clear(du)
+		t.defUse[id] = du[:0]
+	}
+	for _, id := range t.touchedDefBlock {
+		db := t.defBlock[id]
+		clear(db)
+		t.defBlock[id] = db[:0]
+	}
+	clear(t.uses)
+	t.uses = t.uses[:0]
+	clear(t.edges)
+	t.edges = t.edges[:0]
+	clear(t.latticeCells)
+	f.RetSparseSet(t.inUses)
+	f.Cache.FreeBoolSlice(t.visitedBlock)
+	t.inUses = nil
+	t.visitedBlock = nil
+	t.f = nil
+	if len(t.defUse) <= 65536 && len(t.visitedEdgeMask) <= 8192 {
+		sccpWorkPool.Put(t)
+	}
+}
+
+func (t *worklist) isEdgeVisited(edge ssa.Edge) bool {
+	if uint(edge.I) < 64 {
+		return (t.visitedEdgeMask[edge.B.ID] & (uint64(1) << edge.I)) != 0
+	}
+	return t.visitedEdgeExtra[edge]
+}
+
+func (t *worklist) markEdgeVisited(edge ssa.Edge) {
+	if uint(edge.I) < 64 {
+		t.visitedEdgeMask[edge.B.ID] |= uint64(1) << edge.I
+		return
+	}
+	if t.visitedEdgeExtra == nil {
+		t.visitedEdgeExtra = make(map[ssa.Edge]bool)
+	}
+	t.visitedEdgeExtra[edge] = true
 }
 
 // sccp stands for sparse conditional constant propagation, it propagates constants
 // through CFG conditionally and applies constant folding, constant replacement and
 // dead code elimination all together.
 func sccp(f *ssa.Func) {
-	var t worklist
-	t.f = f
-	t.edges = make([]ssa.Edge, 0)
-	t.visited = make(map[ssa.Edge]bool)
-	t.edges = append(t.edges, ssa.Edge{B: f.Entry, I: 0})
-	t.defUse = make(map[*ssa.Value][]*ssa.Value)
-	t.defBlock = make(map[*ssa.Value][]*ssa.Block)
-	t.latticeCells = make(map[*ssa.Value]lattice)
-	t.visitedBlock = f.Cache.AllocBoolSlice(f.NumBlocks())
-	t.inUses = f.NewSparseSet(f.NumValues())
-	defer f.RetSparseSet(t.inUses)
-	defer f.Cache.FreeBoolSlice(t.visitedBlock)
+	if len(f.Blocks) <= 1 && (len(f.Blocks) == 0 || len(f.Entry.Succs) == 0) {
+		return
+	}
+	nv := f.NumValues()
+	nb := f.NumBlocks()
+	t := acquireSCCPWorklist(f, nv, nb)
 
 	// build it early since we rely heavily on the def-use chain later
 	t.buildDefUses()
 
 	// pick up either an edge or SSA value from worklist, process it
 	for {
-		if len(t.edges) > 0 {
-			edge := t.edges[0]
-			t.edges = t.edges[1:]
-			if _, exist := t.visited[edge]; !exist {
+		if t.edgeHead < len(t.edges) {
+			edge := t.edges[t.edgeHead]
+			t.edgeHead++
+			if !t.isEdgeVisited(edge) {
 				dest := edge.B
 				destVisited := t.visitedBlock[dest.ID]
 
 				// mark edge as visited
-				t.visited[edge] = true
+				t.markEdgeVisited(edge)
 				t.visitedBlock[dest.ID] = true
 				for _, val := range dest.Values {
 					if val.Op == ssaop.OpPhi || !destVisited {
@@ -111,9 +206,9 @@ func sccp(f *ssa.Func) {
 			}
 			continue
 		}
-		if len(t.uses) > 0 {
-			use := t.uses[0]
-			t.uses = t.uses[1:]
+		if t.useHead < len(t.uses) {
+			use := t.uses[t.useHead]
+			t.useHead++
 			t.inUses.Remove(use.ID)
 			t.visitValue(use)
 			continue
@@ -128,6 +223,7 @@ func sccp(f *ssa.Func) {
 			f.Warnl(f.Entry.Pos, "Phase SCCP for %v : %v constants, %v dce", f.Name, constCnt, rewireCnt)
 		}
 	}
+	releaseSCCPWorklist(t)
 }
 
 func equals(a, b lattice) bool {
@@ -234,11 +330,7 @@ func (t *worklist) getLatticeCell(val *ssa.Value) lattice {
 		// they are always worst
 		return lattice{bottom, nil}
 	}
-	lt, exist := t.latticeCells[val]
-	if !exist {
-		return lattice{top, nil} // optimistically for un-visited value
-	}
-	return lt
+	return t.latticeCells[val.ID]
 }
 
 func isConst(val *ssa.Value) bool {
@@ -259,24 +351,29 @@ func isConst(val *ssa.Value) bool {
 func (t *worklist) buildDefUses() {
 	for _, block := range t.f.Blocks {
 		for _, val := range block.Values {
+			if !possibleConst(val) {
+				continue
+			}
 			for _, arg := range val.Args {
 				// find its uses, only uses that can become constants take into account
-				if possibleConst(arg) && possibleConst(val) {
-					// Phi may refer to itself as uses, avoid duplicate visits
-					if arg == val {
-						continue
+				if arg != val && possibleConst(arg) {
+					if len(t.defUse[arg.ID]) == 0 {
+						t.touchedDefUse = append(t.touchedDefUse, arg.ID)
+						if cap(t.defUse[arg.ID]) < int(arg.Uses) {
+							t.defUse[arg.ID] = make([]*ssa.Value, 0, arg.Uses)
+						}
 					}
-					if _, exist := t.defUse[arg]; !exist {
-						t.defUse[arg] = make([]*ssa.Value, 0, arg.Uses)
-					}
-					t.defUse[arg] = append(t.defUse[arg], val)
+					t.defUse[arg.ID] = append(t.defUse[arg.ID], val)
 				}
 			}
 		}
 		for _, ctl := range block.ControlValues() {
 			// for control values that can become constants, find their use blocks
 			if possibleConst(ctl) {
-				t.defBlock[ctl] = append(t.defBlock[ctl], block)
+				if len(t.defBlock[ctl.ID]) == 0 {
+					t.touchedDefBlock = append(t.touchedDefBlock, ctl.ID)
+				}
+				t.defBlock[ctl.ID] = append(t.defBlock[ctl.ID], block)
 			}
 		}
 	}
@@ -284,7 +381,7 @@ func (t *worklist) buildDefUses() {
 
 // addUses finds all uses of value and appends them into work list for further process
 func (t *worklist) addUses(val *ssa.Value) {
-	for _, use := range t.defUse[val] {
+	for _, use := range t.defUse[val.ID] {
 		// Provenly not a constant, ignore
 		useLt := t.getLatticeCell(use)
 		if useLt.tag == bottom {
@@ -296,7 +393,7 @@ func (t *worklist) addUses(val *ssa.Value) {
 			t.uses = append(t.uses, use)
 		}
 	}
-	for _, block := range t.defBlock[val] {
+	for _, block := range t.defBlock[val.ID] {
 		if t.visitedBlock[block.ID] {
 			t.propagate(block)
 		}
@@ -313,7 +410,7 @@ func (t *worklist) meet(val *ssa.Value) lattice {
 		// 		Top ∩ any = any
 		// Top participates in meet() but does not affect the result, so here
 		// we will ignore Top and only take other lattices into consideration.
-		if _, exist := t.visited[edge]; exist {
+		if t.isEdgeVisited(edge) {
 			lt := t.getLatticeCell(val.Args[i])
 			if lt.tag == constant {
 				if optimisticLt.tag == top {
@@ -387,33 +484,22 @@ func (t *worklist) visitValue(val *ssa.Value) {
 	}
 
 	// Provenly not a constant, fast fail
-	oldLt := t.getLatticeCell(val)
+	oldLt := t.latticeCells[val.ID]
 	if oldLt.tag == bottom {
 		return
 	}
-
-	// Re-visit all uses of value if its lattice is changed
-	defer func() {
-		newLt := t.getLatticeCell(val)
-		if !equals(newLt, oldLt) {
-			if oldLt.tag > newLt.tag {
-				t.f.Fatalf("Must lower lattice\n")
-			}
-			t.addUses(val)
-		}
-	}()
 
 	switch val.Op {
 	// they are constant values, aren't they?
 	case ssaop.OpConst64, ssaop.OpConst32, ssaop.OpConst16, ssaop.OpConst8,
 		ssaop.OpConstBool, ssaop.OpConst32F, ssaop.OpConst64F: //TODO: support ConstNil ConstString etc
-		t.latticeCells[val] = lattice{constant, val}
+		t.latticeCells[val.ID] = lattice{constant, val}
 	// lattice value of copy(x) actually means lattice value of (x)
 	case ssaop.OpCopy:
-		t.latticeCells[val] = t.getLatticeCell(val.Args[0])
+		t.latticeCells[val.ID] = t.getLatticeCell(val.Args[0])
 	// phi should be processed specially
 	case ssaop.OpPhi:
-		t.latticeCells[val] = t.meet(val)
+		t.latticeCells[val.ID] = t.meet(val)
 	// fold 1-input operations:
 	case
 		// negate
@@ -442,9 +528,9 @@ func (t *worklist) visitValue(val *ssa.Value) {
 
 		if lt1.tag == constant {
 			// here we take a shortcut by reusing generic rules to fold constants
-			t.latticeCells[val] = computeLattice(t.f, val, lt1.val)
+			t.latticeCells[val.ID] = computeLattice(t.f, val, lt1.val)
 		} else {
-			t.latticeCells[val] = lattice{lt1.tag, nil}
+			t.latticeCells[val.ID] = lattice{lt1.tag, nil}
 		}
 	// fold 2-input operations
 	case
@@ -489,16 +575,25 @@ func (t *worklist) visitValue(val *ssa.Value) {
 
 		if lt1.tag == constant && lt2.tag == constant {
 			// here we take a shortcut by reusing generic rules to fold constants
-			t.latticeCells[val] = computeLattice(t.f, val, lt1.val, lt2.val)
+			t.latticeCells[val.ID] = computeLattice(t.f, val, lt1.val, lt2.val)
 		} else {
 			if lt1.tag == bottom || lt2.tag == bottom {
-				t.latticeCells[val] = lattice{bottom, nil}
+				t.latticeCells[val.ID] = lattice{bottom, nil}
 			} else {
-				t.latticeCells[val] = lattice{top, nil}
+				t.latticeCells[val.ID] = lattice{top, nil}
 			}
 		}
 	default:
 		// Any other type of value cannot be a constant, they are always worst(Bottom)
+	}
+
+	// Re-visit all uses of value if its lattice is changed
+	newLt := t.latticeCells[val.ID]
+	if !equals(newLt, oldLt) {
+		if oldLt.tag > newLt.tag {
+			t.f.Fatalf("Must lower lattice\n")
+		}
+		t.addUses(val)
 	}
 }
 
@@ -582,8 +677,15 @@ func rewireSuccessor(block *ssa.Block, constVal *ssa.Value) bool {
 // to be constants.
 func (t *worklist) replaceConst() (int, int) {
 	constCnt, rewireCnt := 0, 0
-	for val, lt := range t.latticeCells {
-		if lt.tag == constant {
+	for _, b := range t.f.Blocks {
+		for _, val := range b.Values {
+			if int(val.ID) >= len(t.latticeCells) {
+				continue
+			}
+			lt := t.latticeCells[val.ID]
+			if lt.tag != constant {
+				continue
+			}
 			if !isConst(val) {
 				if t.f.Pass.Debug > 0 {
 					t.f.Warnl(val.Pos, "Replace %v with %v", val.LongString(), lt.val.LongString())
@@ -593,8 +695,7 @@ func (t *worklist) replaceConst() (int, int) {
 				constCnt++
 			}
 			// If const value controls this block, rewires successors according to its value
-			ctrlBlock := t.defBlock[val]
-			for _, block := range ctrlBlock {
+			for _, block := range t.defBlock[val.ID] {
 				if rewireSuccessor(block, lt.val) {
 					rewireCnt++
 					if t.f.Pass.Debug > 0 {

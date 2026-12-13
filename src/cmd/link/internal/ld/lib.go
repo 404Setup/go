@@ -450,8 +450,14 @@ func loadinternal(ctxt *Link, name string) *sym.Library {
 			return addlibpath(ctxt, "internal", "internal", "", name, shlib, zerofp)
 		}
 	}
-	if ctxt.PackageFile != nil {
-		if pname := ctxt.PackageFile[name]; pname != "" {
+	if ctxt.PackageFile != nil || ctxt.PackagePack != nil {
+		pname := ctxt.PackageFile[name]
+		if pname == "" && ctxt.PackagePack != nil {
+			if spec := ctxt.PackagePack[name]; spec != "" {
+				pname = "pack:" + spec
+			}
+		}
+		if pname != "" {
 			return addlibpath(ctxt, "internal", "internal", pname, name, "", zerofp)
 		}
 		ctxt.Logf("loadinternal: cannot find %s\n", name)
@@ -547,15 +553,16 @@ func (ctxt *Link) loadlib() {
 		return ctxt.loader.SymName(s)
 	}
 
+	ctxt.preloadPackagePacks()
+
 	// ctxt.Library grows during the loop, so not a range loop.
 	i := 0
 	for ; i < len(ctxt.Library); i++ {
-		lib := ctxt.Library[i]
-		if lib.Shlib == "" {
+		if ctxt.Library[i].Shlib == "" {
 			if ctxt.Debugvlog > 1 {
-				ctxt.Logf("autolib: %s (from %s)\n", lib.File, lib.Objref)
+				ctxt.Logf("autolib: %s (from %s)\n", ctxt.Library[i].File, ctxt.Library[i].Objref)
 			}
-			loadobjfile(ctxt, lib)
+			loadobjfile(ctxt, ctxt.Library[i])
 		}
 	}
 
@@ -570,6 +577,7 @@ func (ctxt *Link) loadlib() {
 		loadinternal(ctxt, "runtime/asan")
 	}
 	loadinternal(ctxt, "runtime")
+	ctxt.preloadPackedLibs(ctxt.Library[i:])
 	for ; i < len(ctxt.Library); i++ {
 		lib := ctxt.Library[i]
 		if lib.Shlib == "" {
@@ -1095,15 +1103,177 @@ func nextar(bp *bio.Reader, off int64, a *ArHdr) int64 {
 	return arsize + SAR_HDR
 }
 
+type packPreloadTask struct {
+	specStr string
+	spec    goobj.PackSpec
+	file    *os.File
+	raw     []byte
+}
+
+func (ctxt *Link) preloadPackagePacks() {
+	if len(ctxt.PackagePack) < 2 {
+		return
+	}
+	seen := make(map[string]struct{}, len(ctxt.PackagePack))
+	todo := make([]packPreloadTask, 0, len(ctxt.PackagePack))
+	for pkg, specStr := range ctxt.PackagePack {
+		if ctxt.linkShared && ctxt.PackageShlib[pkg] != "" {
+			continue
+		}
+		if ctxt.PackageFile[pkg] != "" {
+			continue
+		}
+		if _, ok := ctxt.packedCache[specStr]; ok {
+			continue
+		}
+		if _, dup := seen[specStr]; dup {
+			continue
+		}
+		spec, perr := goobj.ParsePackSpec(specStr)
+		if perr != nil {
+			continue
+		}
+		seen[specStr] = struct{}{}
+		todo = append(todo, packPreloadTask{specStr: specStr, spec: spec})
+	}
+	ctxt.preloadPackTasks(todo)
+}
+
+func (ctxt *Link) preloadPackedLibs(libs []*sym.Library) {
+	if len(libs) < 2 {
+		return
+	}
+	seen := make(map[string]struct{}, len(libs))
+	var todo []packPreloadTask
+	for _, lib := range libs {
+		if lib.Shlib != "" {
+			continue
+		}
+		specStr, isPack := strings.CutPrefix(lib.File, "pack:")
+		if !isPack {
+			continue
+		}
+		if _, ok := ctxt.packedCache[specStr]; ok {
+			continue
+		}
+		if _, dup := seen[specStr]; dup {
+			continue
+		}
+		spec, perr := goobj.ParsePackSpec(specStr)
+		if perr != nil {
+			continue
+		}
+		seen[specStr] = struct{}{}
+		todo = append(todo, packPreloadTask{specStr: specStr, spec: spec})
+	}
+	ctxt.preloadPackTasks(todo)
+}
+
+func (ctxt *Link) preloadPackTasks(todo []packPreloadTask) {
+	if len(todo) < 2 {
+		return
+	}
+	slices.SortFunc(todo, func(a, b packPreloadTask) int {
+		if b.spec.RawSize > a.spec.RawSize {
+			return 1
+		}
+		if b.spec.RawSize < a.spec.RawSize {
+			return -1
+		}
+		return 0
+	})
+
+	openFiles := make(map[string]*os.File, 8)
+	defer func() {
+		for _, f := range openFiles {
+			_ = f.Close()
+		}
+	}()
+	for i := range todo {
+		p := todo[i].spec.Path
+		f, ok := openFiles[p]
+		if !ok {
+			var err error
+			f, err = os.Open(p)
+			if err != nil {
+				f = nil
+			}
+			openFiles[p] = f
+		}
+		todo[i].file = f
+	}
+
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 2 {
+		workers = 2
+	}
+	if workers > len(todo) {
+		workers = len(todo)
+	}
+	ch := make(chan int, len(todo))
+	for idx := range todo {
+		ch <- idx
+	}
+	close(ch)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for idx := range ch {
+				t := &todo[idx]
+				var raw []byte
+				var rerr error
+				if t.file != nil {
+					raw, rerr = goobj.ReadPackObjWithFile(t.file, t.spec)
+				} else {
+					raw, rerr = goobj.ReadPackObj(t.spec)
+				}
+				if rerr == nil {
+					t.raw = raw
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if ctxt.packedCache == nil {
+		ctxt.packedCache = make(map[string][]byte, len(todo))
+	}
+	for _, t := range todo {
+		if t.raw != nil {
+			ctxt.packedCache[t.specStr] = t.raw
+		}
+	}
+}
+
 func loadobjfile(ctxt *Link, lib *sym.Library) {
 	pkg := objabi.PathToPrefix(lib.Pkg)
 
 	if ctxt.Debugvlog > 1 {
 		ctxt.Logf("ldobj: %s (%s)\n", lib.File, pkg)
 	}
-	f, err := bio.Open(lib.File)
-	if err != nil {
-		Exitf("cannot open file %s: %v", lib.File, err)
+	var f *bio.Reader
+	if specStr, isPack := strings.CutPrefix(lib.File, "pack:"); isPack {
+		if raw, ok := ctxt.packedCache[specStr]; ok {
+			delete(ctxt.packedCache, specStr)
+			f = bio.NewBytesReader(raw)
+		} else {
+			spec, perr := goobj.ParsePackSpec(specStr)
+			if perr != nil {
+				Exitf("cannot parse pack spec %s: %v", lib.File, perr)
+			}
+			raw, rerr := goobj.ReadPackObj(spec)
+			if rerr != nil {
+				Exitf("cannot read packed package %s: %v", lib.File, rerr)
+			}
+			f = bio.NewBytesReader(raw)
+		}
+	} else {
+		var err error
+		f, err = bio.Open(lib.File)
+		if err != nil {
+			Exitf("cannot open file %s: %v", lib.File, err)
+		}
 	}
 	defer f.Close()
 	defer func() {
@@ -1187,6 +1357,7 @@ type Hostobj struct {
 	pkg    string
 	pn     string
 	file   string
+	data   []byte
 	off    int64
 	length int64
 }
@@ -1241,6 +1412,7 @@ func ldhostobj(ld func(*Link, *bio.Reader, string, int64, string), headType obja
 	h.pkg = pkg
 	h.pn = pn
 	h.file = file
+	h.data = f.Bytes()
 	h.off = f.Offset()
 	h.length = length
 	return h
@@ -1254,9 +1426,15 @@ func hostobjs(ctxt *Link) {
 
 	for i := 0; i < len(hostobj); i++ {
 		h = &hostobj[i]
-		f, err := bio.Open(h.file)
-		if err != nil {
-			Exitf("cannot reopen %s: %v", h.pn, err)
+		var f *bio.Reader
+		if h.data != nil {
+			f = bio.NewBytesReader(h.data)
+		} else {
+			var err error
+			f, err = bio.Open(h.file)
+			if err != nil {
+				Exitf("cannot reopen %s: %v", h.pn, err)
+			}
 		}
 		f.MustSeek(h.off, 0)
 		if h.ld == nil {
@@ -1344,6 +1522,15 @@ func (ctxt *Link) hostobjCopy() (paths []string) {
 				<-sema
 				wg.Done()
 			}()
+			if h.data != nil {
+				if h.off < 0 || h.length < 0 || h.off+h.length > int64(len(h.data)) {
+					Exitf("invalid host object bounds %s", h.pn)
+				}
+				if err := os.WriteFile(dst, h.data[h.off:h.off+h.length], 0o666); err != nil {
+					Exitf("cannot write %s: %v", dst, err)
+				}
+				return
+			}
 			f, err := os.Open(h.file)
 			if err != nil {
 				Exitf("cannot reopen %s: %v", h.pn, err)

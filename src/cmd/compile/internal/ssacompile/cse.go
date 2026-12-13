@@ -19,6 +19,10 @@ import (
 // Values are just relinked, nothing is deleted. A subsequent deadcode
 // pass is required to actually remove duplicate expressions.
 func cse(f *ssa.Func) {
+	cseChanged(f)
+}
+
+func cseChanged(f *ssa.Func) bool {
 	// Two values are equivalent if they satisfy the following definition:
 	// equivalent(v, w):
 	//   v.op == w.op
@@ -36,10 +40,8 @@ func cse(f *ssa.Func) {
 
 	// Make initial coarse partitions by using a subset of the conditions above.
 	a := f.Cache.AllocValueSlice(f.NumValues())
-	defer func() { f.Cache.FreeValueSlice(a) }() // inside closure to use final value of a
 	a = a[:0]
 	o := f.Cache.AllocInt32Slice(f.NumValues()) // the ordering score for stores
-	defer func() { f.Cache.FreeInt32Slice(o) }()
 	if f.Auxmap == nil {
 		f.Auxmap = ssa.AuxMap{}
 	}
@@ -55,6 +57,13 @@ func cse(f *ssa.Func) {
 		}
 	}
 	partition := partitionValues(a, f.Auxmap)
+	if len(partition) == 0 {
+		f.Cache.FreeValueSlice(a)
+		f.Cache.FreeInt32Slice(o)
+		return false
+	}
+	defer func() { f.Cache.FreeValueSlice(a) }() // inside closure to use final value of a
+	defer f.Cache.FreeInt32Slice(o)
 
 	// map from value id back to eqclass id
 	valueEqClass := f.Cache.AllocIDSlice(f.NumValues())
@@ -171,8 +180,12 @@ func cse(f *ssa.Func) {
 
 	// pending holds the values to look at in the next round, and queued marks
 	// the ones already on it. Every value starts there.
-	queued := make([]bool, f.NumValues())
-	pending := make([]*ssa.Value, 0, len(a))
+	queued := f.Cache.AllocBoolSlice(f.NumValues())
+	clear(queued)
+	defer f.Cache.FreeBoolSlice(queued)
+	pendingBuf := f.Cache.AllocValueSlice(len(a))
+	defer f.Cache.FreeValueSlice(pendingBuf)
+	pending := pendingBuf[:0]
 	for _, e := range partition {
 		for _, v := range e {
 			pending = append(pending, v)
@@ -211,7 +224,9 @@ func cse(f *ssa.Func) {
 
 	var keyA, keyB []ssa.ID
 	var runs []int
-	var dirty []*ssa.Value
+	dirtyBuf := f.Cache.AllocValueSlice(len(a))
+	defer f.Cache.FreeValueSlice(dirtyBuf)
+	dirty := dirtyBuf[:0]
 	for len(pending) > 0 {
 		dirty, pending = pending, dirty[:0]
 		// Group this round's changed values by the class they sit in, so each
@@ -327,6 +342,9 @@ func cse(f *ssa.Func) {
 	// Drop the slots left behind by classes that dissolved, restoring the
 	// invariant that every class in partition holds two or more values.
 	partition = slices.DeleteFunc(partition, func(e eqclass) bool { return len(e) < 2 })
+	if len(partition) == 0 && !f.HTMLWriter.Enabled() {
+		return false
+	}
 
 	sdom := f.Sdom()
 
@@ -334,6 +352,7 @@ func cse(f *ssa.Func) {
 	// if v and w are in the same equivalence class and v dominates w.
 	rewrite := f.Cache.AllocValueSlice(f.NumValues())
 	defer f.Cache.FreeValueSlice(rewrite)
+	hasRewrite := false
 	for _, e := range partition {
 		slices.SortFunc(e, func(v, w *ssa.Value) int {
 			if c := cmp.Compare(sdom.DomOrder(v.Block), sdom.DomOrder(w.Block)); c != 0 {
@@ -405,6 +424,7 @@ func cse(f *ssa.Func) {
 				}
 				if sdom.IsAncestorEq(v.Block, w.Block) {
 					rewrite[w.ID] = v
+					hasRewrite = true
 					e[j] = nil
 				} else {
 					// e is sorted by domorder, so v.Block doesn't dominate any subsequent blocks in e
@@ -412,6 +432,10 @@ func cse(f *ssa.Func) {
 				}
 			}
 		}
+	}
+
+	if !hasRewrite && !f.HTMLWriter.Enabled() && f.Pass.Stats == 0 {
+		return false
 	}
 
 	rewrites := int64(0)
@@ -463,6 +487,7 @@ func cse(f *ssa.Func) {
 		}
 		return fmt.Sprintf("effmem %s (skips %d)", ssa.ValueHTML(memID), skips)
 	})
+	return hasRewrite
 }
 
 // storeOrdering computes the order for stores by iterate over the store

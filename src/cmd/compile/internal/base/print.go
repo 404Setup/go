@@ -282,7 +282,7 @@ func ErrorExit() {
 	if Flag.LowerO != "" && Flag.ExportPipe == "" {
 		os.Remove(Flag.LowerO)
 	}
-	os.Exit(2)
+	Exit(2)
 }
 
 // ExitIfErrors calls ErrorExit if any errors have been reported.

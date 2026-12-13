@@ -50,6 +50,15 @@ func LZ4CompressIfSmaller(src []byte) ([]byte, bool) {
 	if limit <= 0 {
 		return nil, false
 	}
+	return LZ4CompressRaw(src, limit)
+}
+
+// LZ4CompressRaw compresses src as a raw LZ4 block if output fits within limit bytes.
+func LZ4CompressRaw(src []byte, limit int) ([]byte, bool) {
+	n := len(src)
+	if n < 64 || n > lz4MaxRawLen || limit <= 0 {
+		return nil, false
+	}
 
 	tblPtr := lz4TablePool.Get().(*[lz4HashSize]uint32)
 	clear(tblPtr[:])
@@ -171,14 +180,32 @@ func LZ4CompressIfSmaller(src []byte) ([]byte, bool) {
 
 // LZ4Decompress decompresses an LZ4 block expecting exact uncompressed size rawLen.
 func LZ4Decompress(src []byte, rawLen int) ([]byte, error) {
+	return lz4DecompressBounded(src, rawLen, rawLen, false)
+}
+
+// LZ4DecompressPrefix decompresses up to maxBytes of an LZ4 block whose total raw length is rawLen.
+func LZ4DecompressPrefix(src []byte, rawLen, maxBytes int) ([]byte, error) {
+	if maxBytes <= 0 {
+		return nil, nil
+	}
+	if maxBytes >= rawLen {
+		return lz4DecompressBounded(src, rawLen, rawLen, false)
+	}
+	return lz4DecompressBounded(src, rawLen, maxBytes, true)
+}
+
+func lz4DecompressBounded(src []byte, rawLen, want int, prefixOnly bool) ([]byte, error) {
 	if rawLen <= 0 || rawLen > lz4MaxRawLen || len(src) == 0 {
 		return nil, errLZ4Corrupt
 	}
 	if uint64(rawLen) > uint64(len(src))*256+32 {
 		return nil, errLZ4Corrupt
 	}
+	if want > rawLen {
+		want = rawLen
+	}
 
-	dst := make([]byte, rawLen)
+	dst := make([]byte, want)
 	si := 0
 	di := 0
 
@@ -206,15 +233,20 @@ func LZ4Decompress(src []byte, rawLen int) ([]byte, error) {
 		if litLen > len(src)-si || litLen > rawLen-di {
 			return nil, errLZ4Corrupt
 		}
+		if prefixOnly && di+litLen >= want {
+			n := want - di
+			copy(dst[di:want], src[si:si+n])
+			return dst, nil
+		}
 		copy(dst[di:di+litLen], src[si:si+litLen])
 		si += litLen
 		di += litLen
 
 		if si == len(src) {
-			if di != rawLen {
+			if !prefixOnly && di != rawLen {
 				return nil, errLZ4Corrupt
 			}
-			return dst, nil
+			return dst[:di], nil
 		}
 
 		if si+2 > len(src) {
@@ -247,19 +279,26 @@ func LZ4Decompress(src []byte, rawLen int) ([]byte, error) {
 			return nil, errLZ4Corrupt
 		}
 
-		if offset >= matchLen {
-			copy(dst[di:di+matchLen], dst[di-offset:di-offset+matchLen])
-			di += matchLen
+		copyLen := matchLen
+		if prefixOnly && di+copyLen > want {
+			copyLen = want - di
+		}
+		if offset >= copyLen {
+			copy(dst[di:di+copyLen], dst[di-offset:di-offset+copyLen])
+			di += copyLen
 		} else {
-			for matchLen > 0 {
-				chunk := min(offset, matchLen)
+			for rem := copyLen; rem > 0; {
+				chunk := min(offset, rem)
 				copy(dst[di:di+chunk], dst[di-offset:di-offset+chunk])
 				di += chunk
-				matchLen -= chunk
-				if offset < matchLen {
+				rem -= chunk
+				if offset < rem {
 					offset += chunk
 				}
 			}
+		}
+		if prefixOnly && di >= want {
+			return dst, nil
 		}
 	}
 

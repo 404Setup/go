@@ -702,9 +702,11 @@ func (sc *shellCmd) wait() ([]byte, error) {
 		aj := a.json
 		aj.Cmd = append(aj.Cmd, joinUnambiguously(sc.cmdline))
 		aj.CmdReal += elapsed
-		if ps := sc.cmd.ProcessState; ps != nil {
-			aj.CmdUser += ps.UserTime()
-			aj.CmdSys += ps.SystemTime()
+		if sc.cmd != nil {
+			if ps := sc.cmd.ProcessState; ps != nil {
+				aj.CmdUser += ps.UserTime()
+				aj.CmdSys += ps.SystemTime()
+			}
 		}
 	}
 

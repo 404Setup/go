@@ -301,15 +301,37 @@ func (s *StackAllocState) Stackalloc() {
 // computeLive computes a map from block ID to a list of
 // stack-slot-needing value IDs live at the end of that block.
 func (s *StackAllocState) computeLive(spillLive [][]ID) {
+	f := s.f
+	nb := f.NumBlocks()
+	if cap(s.Live) >= nb {
+		s.Live = s.Live[:nb]
+		for i := range s.Live {
+			s.Live[i] = s.Live[i][:0]
+		}
+	} else {
+		s.Live = make([][]ID, nb)
+	}
+
+	hasNeedSlot := false
+	for i := range s.values {
+		if s.values[i].needSlot {
+			hasNeedSlot = true
+			break
+		}
+	}
+	if !hasNeedSlot && len(spillLive) == 0 {
+		return
+	}
 
 	// Because values using stack slots are few and far inbetween
 	// (compared to the set of all values), we use a path exploration
 	// algorithm to calculate liveness here.
-	f := s.f
 	for _, b := range f.Blocks {
-		for _, spillvid := range spillLive[b.ID] {
-			val := &s.values[spillvid]
-			val.addUseBlock(b, true)
+		if spillLive != nil {
+			for _, spillvid := range spillLive[b.ID] {
+				val := &s.values[spillvid]
+				val.addUseBlock(b, true)
+			}
 		}
 		for _, v := range b.Values {
 			for i, a := range v.Args {
@@ -332,30 +354,13 @@ func (s *StackAllocState) computeLive(spillLive [][]ID) {
 		}
 	}
 
-	s.Live = make([][]ID, f.NumBlocks())
-	push := func(bid, vid ID) {
-		l := s.Live[bid]
-		if l == nil || l[len(l)-1] != vid {
-			l = append(l, vid)
-			s.Live[bid] = l
-		}
+	if !hasNeedSlot {
+		return
 	}
-	// TODO: If we can help along the interference graph by calculating livein sets,
-	// we can do so trivially by turning this sparse set into an array of arrays
-	// and checking the top for the current value instead of inclusion in the sparse set.
-	seen := f.NewSparseSet(f.NumBlocks())
-	defer f.RetSparseSet(seen)
-	// instead of pruning out duplicate blocks when we build the useblocks slices
-	// or when we add them to the queue, rely on the seen set to stop considering
-	// them. This is slightly faster than building the workqueues as sets
-	//
-	// However, this means that the queue can grow larger than the number of blocks,
-	// usually in very short functions. Returning a slice with values appended beyond the
-	// original allocation can corrupt the allocator state, so cap the queue and return
-	// the originally allocated slice regardless.
-	allocedBqueue := f.Cache.AllocBlockSlice(f.NumBlocks())
-	defer f.Cache.FreeBlockSlice(allocedBqueue)
-	bqueue := allocedBqueue[:0:f.NumBlocks()]
+
+	seen := f.NewSparseSet(nb)
+	allocedBqueue := f.Cache.AllocBlockSlice(nb)
+	bqueue := allocedBqueue[:0:nb]
 
 	for vid, v := range s.values {
 		if !v.needSlot {
@@ -365,7 +370,11 @@ func (s *StackAllocState) computeLive(spillLive [][]ID) {
 		bqueue = bqueue[:0]
 		for _, b := range v.useBlocks {
 			if b.liveout {
-				push(b.b.ID, ID(vid))
+				bid := b.b.ID
+				l := s.Live[bid]
+				if len(l) == 0 || l[len(l)-1] != ID(vid) {
+					s.Live[bid] = append(l, ID(vid))
+				}
 			}
 			bqueue = append(bqueue, b.b)
 		}
@@ -377,11 +386,18 @@ func (s *StackAllocState) computeLive(spillLive [][]ID) {
 			}
 			seen.Add(work.ID)
 			for _, e := range work.Preds {
-				push(e.B.ID, ID(vid))
+				bid := e.B.ID
+				l := s.Live[bid]
+				if len(l) == 0 || l[len(l)-1] != ID(vid) {
+					s.Live[bid] = append(l, ID(vid))
+				}
 				bqueue = append(bqueue, e.B)
 			}
 		}
 	}
+
+	f.Cache.FreeBlockSlice(allocedBqueue)
+	f.RetSparseSet(seen)
 
 	if s.f.Pass.Debug > StackDebug {
 		for _, b := range s.f.Blocks {

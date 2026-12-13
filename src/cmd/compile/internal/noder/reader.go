@@ -1262,7 +1262,7 @@ func (r *reader) funcExt(name *ir.Name, method *types.Sym) {
 				Cost:            int32(cost &^ inlinePropertiesFlag),
 				CanDelayResults: r.Bool(),
 			}
-			if cost&inlinePropertiesFlag != 0 || buildcfg.Experiment.NewInliner {
+			if cost&inlinePropertiesFlag != 0 {
 				fn.Inl.Properties = r.String()
 			}
 		}

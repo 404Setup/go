@@ -21,6 +21,9 @@ const maxShadowRanges = 64
 // another store to the same location, with no intervening load.
 // This implementation only works within a basic block. TODO: use something more global.
 func dse(f *ssa.Func) {
+	if !f.MayHaveStore {
+		return
+	}
 	var stores []*ssa.Value
 	loadUse := f.NewSparseSet(f.NumValues())
 	defer f.RetSparseSet(loadUse)
@@ -244,6 +247,9 @@ func (sr *shadowRanges) add(lo, hi int64) {
 // reaches stores then we delete all the stores. The other operations will then
 // be eliminated by the dead code elimination pass.
 func elimDeadAutosGeneric(f *ssa.Func) {
+	if !f.MayHaveLocalAddr {
+		return
+	}
 	addr := make(map[*ssa.Value]*ir.Name) // values that the address of the auto reaches
 	elim := make(map[*ssa.Value]*ir.Name) // values that could be eliminated if the auto is
 	move := make(map[*ir.Name]ir.NameSet) // for a (Move &y &x _) and y is unused, move[y].Add(x)
@@ -433,6 +439,10 @@ func elimDeadAutosGeneric(f *ssa.Func) {
 // elimUnreadAutos deletes stores (and associated bookkeeping ops VarDef and VarKill)
 // to autos that are never read from.
 func elimUnreadAutos(f *ssa.Func) {
+	elimUnreadAutosChanged(f)
+}
+
+func elimUnreadAutosChanged(f *ssa.Func) bool {
 	// Loop over all ops that affect autos taking note of which
 	// autos we need and also stores that we might be able to
 	// eliminate.
@@ -471,6 +481,7 @@ func elimUnreadAutos(f *ssa.Func) {
 	}
 
 	// Eliminate stores to unread autos.
+	changed := false
 	for _, store := range stores {
 		n, _ := store.Aux.(*ir.Name)
 		if seen.Has(n) {
@@ -482,7 +493,9 @@ func elimUnreadAutos(f *ssa.Func) {
 		store.Aux = nil
 		store.AuxInt = 0
 		store.Op = ssaop.OpCopy
+		changed = true
 	}
+	return changed
 }
 
 // isABIInternalParam returns whether n is a parameter of an ABIInternal

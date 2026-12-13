@@ -36,9 +36,9 @@ func WriteObjFile(ctxt *Link, b *bio.Writer) {
 
 	genFuncInfoSyms(ctxt)
 
-	bufw, objBuf := goobj.NewBufferWriter()
+	start := b.Offset()
 	w := writer{
-		Writer:  bufw,
+		Writer:  goobj.NewWriter(b),
 		ctxt:    ctxt,
 		pkgpath: objabi.PathToPrefix(ctxt.Pkgpath),
 	}
@@ -214,18 +214,11 @@ func WriteObjFile(ctxt *Link, b *bio.Writer) {
 
 	h.Offsets[goobj.BlkEnd] = w.Offset()
 
-	// Fix up block offsets in the header and emit (LZ4-compressed if worthwhile).
-	raw := objBuf.Bytes()
-	h.Put(raw[:h.Size()])
-	if comp, ok := goobj.LZ4CompressIfSmaller(raw); ok {
-		b.WriteString(goobj.MagicLZ4)
-		var lenBuf [4]byte
-		binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(raw)))
-		b.Write(lenBuf[:])
-		b.Write(comp)
-		return
-	}
-	b.Write(raw)
+	// Fix up block offsets in the header.
+	end := start + int64(w.Offset())
+	b.MustSeek(start, 0)
+	h.Write(w.Writer)
+	b.MustSeek(end, 0)
 }
 
 type writer struct {

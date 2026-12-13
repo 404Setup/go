@@ -20,14 +20,21 @@ import (
 // cases too. On architectures that do not allow unaligned accesses, the pass
 // uses pointer alignment facts to avoid introducing unaligned wider operations.
 func memcombine(f *ssa.Func) {
+	if !f.MayHaveOr && !f.MayHaveStore {
+		return
+	}
 	var ptrAlignments []int8
 	if !f.Config.UnalignedOK {
 		ptrAlignments = f.Cache.AllocInt8Slice(f.NumValues())
 		defer f.Cache.FreeInt8Slice(ptrAlignments)
 		computePtrAlignments(f, ptrAlignments)
 	}
-	memcombineLoads(f, ptrAlignments)
-	memcombineStores(f, ptrAlignments)
+	if f.MayHaveOr {
+		memcombineLoads(f, ptrAlignments)
+	}
+	if f.MayHaveStore {
+		memcombineStores(f, ptrAlignments)
+	}
 }
 
 func memcombineLoads(f *ssa.Func, ptrAlignments []int8) {

@@ -14,6 +14,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	rtrace "runtime/trace"
 	"slices"
 	"strings"
@@ -96,6 +97,8 @@ var _ = go11tag
 var counterErrorsGOPATHEntryRelative = counter.New("go/errors:gopath-entry-relative")
 
 func main() {
+	debug.SetGCPercent(400)
+	debug.SetMemoryLimit(768 << 20)
 	log.SetFlags(0)
 	telemetry.MaybeChild() // Run in child mode if this is the telemetry sidecar child process.
 	cmdIsGoTelemetryOff := cmdIsGoTelemetryOff()

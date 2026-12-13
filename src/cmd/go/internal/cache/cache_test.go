@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"internal/testenv"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -350,27 +349,27 @@ func (c *testCache) must(err error) {
 }
 
 func payload(n, size int) []byte {
-	b := bytes.Repeat([]byte{'.'}, size)
-	copy(b, fmt.Sprint(n, ":"))
+	b := make([]byte, size)
+	// Deterministic incompressible stream so PackEncode keeps exact stored size.
+	x := uint64(n)*0x9e3779b97f4a7c15 + 0xbf58476d1ce4e5b9
+	for i := 0; i < size; i += 8 {
+		x ^= x >> 30
+		x *= 0xbf58476d1ce4e5b9
+		x ^= x >> 27
+		x *= 0x94d049bb133111eb
+		x ^= x >> 31
+		v := x
+		for j := 0; j < 8 && i+j < size; j++ {
+			b[i+j] = byte(v)
+			v >>= 8
+		}
+	}
 	return b
 }
 
 func testActionTime(c *DiskCache, id ActionID) (time.Time, bool) {
-	b := id[0]
-	c.idxMu[b].RLock()
-	data, err := os.ReadFile(c.idxPath(b))
-	c.idxMu[b].RUnlock()
-	if err == nil {
-		if _, validLen, ok := parseIdxHeader(data); ok {
-			for off := validLen - idxRecSize; off >= idxHeaderSize; off -= idxRecSize {
-				rec := data[off : off+idxRecSize]
-				if bytes.Equal(rec[0:32], id[:]) {
-					if _, _, _, _, usedNano, _, recOK := decodeIdxRecord(rec); recOK {
-						return time.Unix(0, usedNano), true
-					}
-				}
-			}
-		}
+	if mt, ok := c.testIdxTime(id); ok {
+		return mt, true
 	}
 	if info, err := os.Stat(c.fileName(id, "a")); err == nil {
 		return info.ModTime(), true
@@ -382,60 +381,14 @@ func testOutputTime(c *DiskCache, out OutputID) (time.Time, bool) {
 	if info, err := os.Stat(c.fileName(out, "d")); err == nil {
 		return info.ModTime(), true
 	}
-	b := out[0]
-	c.packMu[b].RLock()
-	data, err := os.ReadFile(c.packPath(b))
-	c.packMu[b].RUnlock()
-	if err == nil {
-		if _, ok := parsePackFileHeader(data); ok {
-			off := packFileHeaderSize
-			for off+packHeaderSize <= len(data) {
-				hdrOut, psize, usedNano, _, _, hdrOK := decodePackEntryHeader(data[off : off+packHeaderSize])
-				if !hdrOK || off+packHeaderSize+int(psize) > len(data) {
-					break
-				}
-				if hdrOut == out {
-					return time.Unix(0, usedNano), true
-				}
-				off += packHeaderSize + int(psize)
-			}
-		}
-	}
-	return time.Time{}, false
+	return c.testPackTime(out)
 }
 
 func setTestActionTime(t *testing.T, c *DiskCache, id ActionID, mt time.Time) {
 	t.Helper()
-	b := id[0]
-	c.idxMu[b].Lock()
-	f, err := lockedfile.Edit(c.idxPath(b))
-	if err == nil {
-		data, rerr := io.ReadAll(f)
-		if rerr == nil {
-			if gen, validLen, ok := parseIdxHeader(data); ok {
-				for off := validLen - idxRecSize; off >= idxHeaderSize; off -= idxRecSize {
-					rec := data[off : off+idxRecSize]
-					if bytes.Equal(rec[0:32], id[:]) {
-						if _, out, size, tm, _, flags, recOK := decodeIdxRecord(rec); recOK {
-							var updated [idxRecSize]byte
-							encodeIdxRecord(updated[:], id, out, size, tm, mt.UnixNano(), flags)
-							if werr := writeAllAt(f, updated[:], int64(off)); werr != nil {
-								t.Fatal(werr)
-							}
-							var genBuf [8]byte
-							binary.LittleEndian.PutUint64(genBuf[:], gen+1)
-							_ = writeAllAt(f, genBuf[:], 8)
-							f.Close()
-							c.idxMu[b].Unlock()
-							return
-						}
-					}
-				}
-			}
-		}
-		f.Close()
+	if c.setTestIdxTime(id, mt) {
+		return
 	}
-	c.idxMu[b].Unlock()
 	if err := os.Chtimes(c.fileName(id, "a"), mt, mt); err != nil {
 		t.Fatal(err)
 	}
@@ -449,40 +402,8 @@ func setTestOutputTime(t *testing.T, c *DiskCache, out OutputID, mt time.Time) {
 		}
 		return
 	}
-	b := out[0]
-	c.packMu[b].Lock()
-	defer c.packMu[b].Unlock()
-	f, err := lockedfile.Edit(c.packPath(b))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	data, err := io.ReadAll(f)
-	if err != nil {
-		t.Fatal(err)
-	}
-	gen, ok := parsePackFileHeader(data)
-	if !ok {
-		t.Fatalf("missing pack header for %x", out)
-	}
-	off := packFileHeaderSize
-	for off+packHeaderSize <= len(data) {
-		hdrOut, psize, _, flags, pcrc, hdrOK := decodePackEntryHeader(data[off : off+packHeaderSize])
-		if !hdrOK || off+packHeaderSize+int(psize) > len(data) {
-			break
-		}
-		if hdrOut == out {
-			var hdr [packHeaderSize]byte
-			encodePackEntryHeader(hdr[:], hdrOut, psize, mt.UnixNano(), flags, pcrc)
-			if err := writeAllAt(f, hdr[:], int64(off)); err != nil {
-				t.Fatal(err)
-			}
-			var genBuf [8]byte
-			binary.LittleEndian.PutUint64(genBuf[:], gen+1)
-			_ = writeAllAt(f, genBuf[:], 8)
-			return
-		}
-		off += packHeaderSize + int(psize)
+	if c.setTestPackTime(out, mt) {
+		return
 	}
 	t.Fatalf("missing pack entry for %x", out)
 }
@@ -880,14 +801,28 @@ func TestCacheLog(t *testing.T) {
 	skipIfLockUnsupported(t)
 	t.Parallel()
 
+	putIncompressible := func(c *testCache, n, total int) {
+		t.Helper()
+		sz := total - idxRecSize - packHeaderSize
+		b := make([]byte, sz)
+		s := uint64(n)*0x9e3779b97f4a7c15 + 1
+		for i := range b {
+			s = s*6364136223846793005 + 1442695040888963407
+			b[i] = byte(s >> 56)
+		}
+		out, _, err := c.Put(dummyID(n), bytes.NewReader(b))
+		c.must(err)
+		c.outs[n] = out
+	}
+
 	dir := t.TempDir()
 	c := newTestCache(t, dir, 1<<40, 0)
-	c.put(1, 2<<20) // expired young entry (removed)
+	putIncompressible(c, 1, 2<<20) // expired young entry (removed)
 	c.clock = c.start.Add(6*24*time.Hour - 35*time.Minute)
-	c.put(2, 1<<20) // promoted to tenured30m below
+	putIncompressible(c, 2, 1<<20) // promoted to tenured30m below
 	c.clock = c.start.Add(6 * 24 * time.Hour)
 	c.use(2)
-	c.put(3, 2<<20) // kept young entry (excluded from tenured)
+	putIncompressible(c, 3, 2<<20) // kept young entry (excluded from tenured)
 	c.must(c.Trim())
 	want := logLine(c.clock, "trim: 24h trigger: 0.005 GiB -> 0.003 GiB in 0s, removed 2 of 6 files, next=5.000 GiB, base=0.003 GiB, tenured=0.001 GiB")
 	wantFile(t, dir, "cache.log", want)

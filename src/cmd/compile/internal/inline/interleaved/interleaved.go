@@ -60,7 +60,7 @@ func DevirtualizeAndInlinePackage(pkg *ir.Package, profile *pgoir.Profile) {
 			fmt.Printf("%v: function %v considered 'big'; reducing max cost of inlinees\n", ir.Line(fn), fn)
 		}
 
-		s := &inlClosureState{bigCaller: bigCaller, profile: profile, fn: fn, callSites: make(map[*ir.ParenExpr]bool), useCounts: calleeUseCounts}
+		s := &inlClosureState{bigCaller: bigCaller, profile: profile, fn: fn, useCounts: calleeUseCounts}
 		s.parenthesize()
 		inlState[fn] = s
 
@@ -170,7 +170,8 @@ func DevirtualizeAndInlineFunc(fn *ir.Func, profile *pgoir.Profile) {
 			fmt.Printf("%v: function %v considered 'big'; reducing max cost of inlinees\n", ir.Line(fn), fn)
 		}
 
-		s := &inlClosureState{bigCaller: bigCaller, profile: profile, fn: fn, callSites: make(map[*ir.ParenExpr]bool), useCounts: make(map[*ir.Func]int)}
+		s := &inlClosureState{bigCaller: bigCaller, profile: profile, fn: fn}
+		s.markFn = s.mark
 		s.parenthesize()
 		s.fixpoint()
 		s.unparenthesize()
@@ -189,6 +190,7 @@ type inlClosureState struct {
 	resolved    []*ir.Func             // for each call in parens, the resolved target of the call
 	useCounts   map[*ir.Func]int       // shared among all InlClosureStates
 	parens      []*ir.ParenExpr
+	markFn      func(ir.Node) ir.Node
 	bigCaller   bool
 	inlinedCost int32 // cumulative body cost, before specialization discounts
 }
@@ -214,6 +216,9 @@ func (s *inlClosureState) resolve(state *devirtualize.State, i int) (*ir.Func, i
 			s.resolved = append(s.resolved, nil)
 		}
 		s.resolved[i] = callee
+		if s.useCounts == nil {
+			s.useCounts = make(map[*ir.Func]int)
+		}
 		c := s.useCounts[callee] + 1
 		s.useCounts[callee] = c
 		return callee, c
@@ -277,9 +282,9 @@ func (s *inlClosureState) mark(n ir.Node) ir.Node {
 
 	// can't wrap TailCall's child into ParenExpr
 	if t, ok := n.(*ir.TailCallStmt); ok {
-		ir.EditChildren(t.Call, s.mark)
+		ir.EditChildren(t.Call, s.markFn)
 	} else {
-		ir.EditChildren(n, s.mark)
+		ir.EditChildren(n, s.markFn)
 	}
 
 	if ok {
@@ -287,6 +292,9 @@ func (s *inlClosureState) mark(n ir.Node) ir.Node {
 			p = ir.NewParenExpr(n.Pos(), n)
 			p.SetType(n.Type())
 			p.SetTypecheck(n.Typecheck())
+			if s.callSites == nil {
+				s.callSites = make(map[*ir.ParenExpr]bool)
+			}
 			s.callSites[p] = true
 		}
 
@@ -301,7 +309,10 @@ func (s *inlClosureState) mark(n ir.Node) ir.Node {
 // parenthesize applies s.mark to all the nodes within
 // s.fn to mark calls and simplify rewriting them in place.
 func (s *inlClosureState) parenthesize() {
-	ir.EditChildren(s.fn, s.mark)
+	if s.markFn == nil {
+		s.markFn = s.mark
+	}
+	ir.EditChildren(s.fn, s.markFn)
 }
 
 func (s *inlClosureState) unparenthesize() {

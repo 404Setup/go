@@ -60,42 +60,46 @@ func ReadFile(name string) (id string, err error) {
 		return "", err
 	}
 
-	tryGccgo := func() (string, error) {
-		return readGccgoArchive(name, f)
-	}
-
 	// Archive header.
+	if id, ok := ReadArchiveBytes(data[:n]); ok {
+		return id, nil
+	}
+	return readGccgoArchive(name, f)
+}
+
+// ReadArchiveBytes extracts the Go archive build ID from the leading bytes of an archive.
+func ReadArchiveBytes(data []byte) (string, bool) {
 	for i := 0; ; i++ { // returns during i==3
 		j := bytes.IndexByte(data, '\n')
 		if j < 0 {
-			return tryGccgo()
+			return "", false
 		}
 		line := data[:j]
 		data = data[j+1:]
 		switch i {
 		case 0:
 			if !bytes.Equal(line, bangArch) {
-				return tryGccgo()
+				return "", false
 			}
 		case 1:
 			if !bytes.HasPrefix(line, pkgdef) {
-				return tryGccgo()
+				return "", false
 			}
 		case 2:
 			if !bytes.HasPrefix(line, goobject) {
-				return tryGccgo()
+				return "", false
 			}
 		case 3:
 			if !bytes.HasPrefix(line, buildid) {
 				// Found the object header, just doesn't have a build id line.
 				// Treat as successful, with empty build id.
-				return "", nil
+				return "", true
 			}
 			id, err := strconv.Unquote(string(line[len(buildid):]))
 			if err != nil {
-				return tryGccgo()
+				return "", false
 			}
-			return id, nil
+			return id, true
 		}
 	}
 }

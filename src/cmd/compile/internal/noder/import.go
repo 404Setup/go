@@ -223,8 +223,7 @@ func readImportFile(path string, target *ir.Package, env *types2.Context, packag
 
 	if packages != nil {
 		pkg2 = packages[path]
-		if !(pkg1.Direct == (pkg2 != nil && pkg2.Complete())) {
-
+		if !base.WorkerMode && !(pkg1.Direct == (pkg2 != nil && pkg2.Complete())) {
 			base.Fatalf("pkg1.Direct == (pkg2 != nil && pkg2.Complete()), path=%s\npackages=%v", path, packages)
 		}
 	}
@@ -235,26 +234,59 @@ func readImportFile(path string, target *ir.Package, env *types2.Context, packag
 	pkg1.Direct = true
 	target.Imports = append(target.Imports, pkg1)
 
-	f, err := openPackage(path)
-	if err != nil {
-		return
+	var data string
+	var importName string
+	var pr pkgbits.PkgDecoder
+	var cachedHit bool
+	if specStr := base.Flag.Cfg.PackagePack[path]; specStr != "" {
+		importName = specStr
+		if d, p, ok := workerExportLookupPack(specStr, pkg1.Path); ok {
+			data, pr, cachedHit = d, p, true
+		} else {
+			data, err = readPackExportData(specStr)
+			if err != nil {
+				return
+			}
+			pr = pkgbits.NewPkgDecoder(pkg1.Path, data)
+			workerExportStorePack(specStr, data, pr)
+		}
+	} else if cName, d, p, _, _, ok := workerExportLookupFile(path, pkg1.Path); ok {
+		importName, data, pr, cachedHit = cName, d, p, true
+	} else {
+		var f *os.File
+		f, err = openPackage(path)
+		if err != nil {
+			return
+		}
+		defer f.Close()
+		importName = f.Name()
+		var fsize, fmtime int64
+		if base.WorkerMode {
+			if st, serr := f.Stat(); serr == nil {
+				fsize = st.Size()
+				fmtime = st.ModTime().UnixNano()
+			}
+		}
+		data, err = readExportData(f)
+		if err != nil {
+			return
+		}
+		pr = pkgbits.NewPkgDecoder(pkg1.Path, data)
+		workerExportStoreFile(importName, data, pr, fsize, fmtime)
 	}
-	defer f.Close()
-
-	data, err := readExportData(f)
-	if err != nil {
-		return
-	}
+	_ = cachedHit
 
 	if base.Debug.Export != 0 {
-		fmt.Printf("importing %s (%s)\n", path, f.Name())
+		fmt.Printf("importing %s (%s)\n", path, importName)
 	}
-
-	pr := pkgbits.NewPkgDecoder(pkg1.Path, data)
 
 	// Read package descriptors for both types2 and compiler backend.
 	readPackage(newPkgReader(pr), pkg1, false)
-	pkg2 = testimporter.ReadPackage(env, packages, pr)
+	var ok bool
+	if pkg2, ok = workerTypes2Lookup(pr, packages); !ok {
+		pkg2 = testimporter.ReadPackage(env, packages, pr)
+		workerTypes2Store(pr, pkg2, packages)
+	}
 
 	// If we imported bundled export data for "simd" and/or "simd/internal/bridge",
 	// mark their types.Pkg as directly imported.
@@ -271,6 +303,66 @@ func readImportFile(path string, target *ir.Package, env *types2.Context, packag
 
 	err = addFingerprint(path, data)
 	return
+}
+
+func readPackExportData(specStr string) (string, error) {
+	spec, err := goobj.ParsePackSpec(specStr)
+	if err != nil {
+		return "", err
+	}
+	var pref []byte
+	if spec.Flags&goobj.PackFlagArSplit != 0 {
+		pref, err = goobj.ReadPackPkgDef(spec)
+	} else {
+		initRead := min(int(spec.RawSize), 128<<10)
+		pref, err = goobj.ReadPackPrefix(spec.Path, spec.Off, spec.StoredSize, spec.RawSize, spec.Flags, initRead)
+	}
+	if err != nil {
+		return "", err
+	}
+	r := bio.NewBytesReader(pref)
+	sz, err := exportdata.FindPackageDefinition(r.Reader)
+	if err != nil {
+		return "", err
+	}
+	hdrEnd := r.Offset()
+	end := int(hdrEnd) + sz
+	if end > len(pref) {
+		pref, err = goobj.ReadPackPrefix(spec.Path, spec.Off, spec.StoredSize, spec.RawSize, spec.Flags, end)
+		if err != nil {
+			return "", err
+		}
+		if len(pref) < end {
+			return "", fmt.Errorf("truncated pack export data: got %d, want %d", len(pref), end)
+		}
+		r = bio.NewBytesReader(pref)
+		r.MustSeek(hdrEnd, 0)
+	}
+	abihdr, _, err := exportdata.ReadObjectHeaders(r.Reader)
+	if err != nil {
+		return "", err
+	}
+	if expect := objabi.HeaderString(); abihdr != expect {
+		return "", fmt.Errorf("object is [%s] expected [%s]", abihdr, expect)
+	}
+	if _, err := exportdata.ReadExportDataHeader(r.Reader, true); err != nil {
+		return "", err
+	}
+	pos := int(r.Offset())
+	if pos > end || end > len(pref) {
+		return "", fmt.Errorf("invalid pack export data range %d:%d (len %d)", pos, end, len(pref))
+	}
+	mapped := string(pref[pos:end])
+	const marker = "\n$$\n"
+	data, ok := strings.CutSuffix(mapped, marker)
+	if !ok {
+		cutoff := mapped
+		if len(cutoff) >= 10 {
+			cutoff = cutoff[len(cutoff)-10:]
+		}
+		return "", fmt.Errorf("expected $$ marker, but found %q (recompile package)", cutoff)
+	}
+	return data, nil
 }
 
 // readExportData returns the contents of GC-created unified export data.

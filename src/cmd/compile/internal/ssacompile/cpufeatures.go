@@ -187,6 +187,45 @@ func cpufeatures(f *ssa.Func) {
 	if arch != goarch.AMD64 && arch != goarch.ARM64 {
 		return
 	}
+	hasFeatureSrc := false
+	if f.Type != nil {
+		for _, field := range f.Type.RecvParamsResults() {
+			if field.Type.IsSIMD() {
+				hasFeatureSrc = true
+				break
+			}
+		}
+	}
+	if !hasFeatureSrc {
+	scanBlocks:
+		for _, b := range f.Blocks {
+			if feat, _ := ifEffect(b); feat != ssa.CPUNone {
+				hasFeatureSrc = true
+				break
+			}
+			for _, v := range b.Values {
+				if noCodeValue(v) {
+					continue
+				}
+				t := v.Type
+				if t.IsSIMD() {
+					hasFeatureSrc = true
+					break scanBlocks
+				}
+				if t.IsResults() {
+					for i := 0; i < t.NumFields(); i++ {
+						if t.FieldType(i).IsSIMD() {
+							hasFeatureSrc = true
+							break scanBlocks
+						}
+					}
+				}
+			}
+		}
+	}
+	if !hasFeatureSrc {
+		return
+	}
 	propagateCPUFeatures(f, ifEffect)
 	if f.Pass.Debug > 0 {
 		for _, b := range f.Blocks {

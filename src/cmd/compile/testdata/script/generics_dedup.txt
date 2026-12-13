@@ -3,11 +3,11 @@
 
 go build -o b.a ./b
 go tool nm b.a
-stdout ' T example/a\.Box\[go\.shape\.int\]\.Called$'
+stdout ' U example/a\.Box\[go\.shape\.int\]\.Called$'        # exact inst already in package a
 stdout ' T example/a\.Box\[go\.shape\.int\]\.Value$'
 stdout ' T example/a\.Box\[go\.shape\.int\]\.Expr$'
-stdout ' T example/a\.id\[go\.shape\.int\]$'              # called by Called
-stdout ' T example/a\.get\[go\.shape\.int\]\.1$'          # get's closure in Called.func1
+! stdout ' T example/a\.id\[go\.shape\.int\]$'             # not compiled in b.a when Called is deduped
+! stdout ' T example/a\.get\[go\.shape\.int\]\.1$'         # not compiled in b.a when Called is deduped
 stdout ' T example/a\.Box\[go\.shape\.string\]\.Unused$'  # not in package a
 stdout ' T example/a\.Box\[go\.shape\.int8\]\.Value$'     # via b.Emb wrapper
 ! stdout ' T .*Box\[go\.shape\.int\]\.Inlined$'
@@ -17,6 +17,9 @@ stdout ' T example/a\.Box\[go\.shape\.int8\]\.Value$'     # via b.Emb wrapper
 # -d=genericsdedup=0 compiles them all.
 go build -gcflags=-d=genericsdedup=0 -o b0.a ./b
 go tool nm b0.a
+stdout ' T example/a\.Box\[go\.shape\.int\]\.Called$'
+stdout ' T example/a\.id\[go\.shape\.int\]$'
+stdout ' T example/a\.get\[go\.shape\.int\]\.1$'
 stdout ' T example/a\.Box\[go\.shape\.int\]\.Inlined$'
 stdout ' T example/a\.Box\[go\.shape\.int\]\.Unused$'
 stdout ' T example/a\.Box\[go\.shape\.int\]\.Unused\.func1$'
