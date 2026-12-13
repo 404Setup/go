@@ -87,6 +87,11 @@ type decoderState struct {
 	jsonopts.Struct
 
 	StringCache *[256]string // only used when unmarshaling; identical to json.stringCache
+
+	// HasPriorErr is set after the first non-fatal error when unmarshaling.
+	// We construct only the first error (which is the one which will be returned to the user)
+	// and use a zero-allocation placeholder for subsequent errors.
+	HasPriorErr bool
 }
 
 // decodeBuffer is a buffer split into 4 segments:
@@ -156,6 +161,7 @@ func (d *Decoder) Reset(r io.Reader, opts ...Options) {
 func (d *decoderState) reset(b []byte, r io.Reader, opts ...Options) {
 	d.state.reset()
 	d.decodeBuffer = decodeBuffer{buf: b, rd: r}
+	d.HasPriorErr = false
 	if len(opts) == 0 {
 		d.Struct = jsonopts.Struct{}
 	} else {

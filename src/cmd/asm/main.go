@@ -39,8 +39,8 @@ type workerResp struct {
 
 func main() {
 	if os.Getenv("GOGC") == "" && os.Getenv("GOMEMLIMIT") == "" {
-		debug.SetGCPercent(-1)
-		debug.SetMemoryLimit(256 << 20)
+		debug.SetGCPercent(200)
+		debug.SetMemoryLimit(128 << 20)
 	}
 	log.SetFlags(0)
 	log.SetPrefix("asm: ")

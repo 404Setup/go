@@ -19,24 +19,23 @@ package load
 // suites into their members, apply the remaining negations, and
 // select the analyzers that apply to each package.
 //
-// The configuration of go test's analysis comes from its built-in
-// configuration (which the -vet flag can override) and from the
-// declarations of go.vet files (see vetfile.go), which in the standard
-// library select members of the vet suite
-// (internal/analysis/suite/vet).
+// The configuration of go test's analysis comes from the declarations
+// of go.vet files (see vetfile.go). An explicit -vet=names flag runs
+// only the enabled analyzers of those names (see
+// work.analysisState.only).
 
 import (
 	"bytes"
 	"context"
 	"fmt"
-	"iter"
 	"maps"
+	"path/filepath"
 	"slices"
 	"strings"
 
+	"cmd/go/internal/base"
 	"cmd/go/internal/build"
 	"cmd/go/internal/modload"
-	"cmd/go/internal/search"
 	"cmd/go/internal/vetfile"
 )
 
@@ -52,12 +51,11 @@ const analysisVetPackage = "internal/analysis/suite/vet"
 // members of a suite variable (pkg.Var[*] or pkg.Var[A,B]), or (if
 // !Decl.Enable) a negation of one, or of analyzers of a given Name.
 //
-// A reference is the declaration of a go.vet file, or (for go test's
-// built-in configuration, as with an explicit -vet flag) a synthesized
-// declaration, whose Scope and Pos are zero.
+// A reference is a declaration of a go.vet file.
 type VetRef struct {
-	Decl    *vetfile.Decl // syntactic declaration in go.vet file (or 'go test -vet' flag)
+	Decl    *vetfile.Decl // syntactic declaration in go.vet file
 	Std     bool          // declaration is in the standard library
+	DirPath string        // import path of the directory of the declaring file, if any
 	matched bool          // whether this ref negated a positive ref for some root package
 
 	// Problems records problems with the reference encountered
@@ -95,16 +93,15 @@ func (ref *VetRef) wholeVar() bool {
 	return !ref.ByName() && (!ref.IsSuite() || ref.AllMembers())
 }
 
-// HasPos reports whether the reference was declared in a file.
-func (ref *VetRef) HasPos() bool { return ref.Decl.File != nil }
+// VisibleFrom reports whether the referent of an (enabling) reference
+// is visible from package p.
+func (ref *VetRef) VisibleFrom(p *Package) bool {
+	return vetfile.Visible(dirImportPath(p), inStd(p), ref.Decl.Var.PkgPath)
+}
 
 // Position returns the position of the reference as "file:line:col",
-// using the file name for display (see readVetFile), or "-vet flag"
-// for a reference of the configuration of an explicit -vet flag.
+// using the file name for display (see readVetFile).
 func (ref *VetRef) Position() string {
-	if !ref.HasPos() {
-		return "-vet flag"
-	}
 	return ref.Decl.Position()
 }
 
@@ -112,48 +109,6 @@ func (ref *VetRef) Position() string {
 // a positive reference for some root package. A negation that
 // does not resolve is accepted if it matched.
 func (ref *VetRef) Matched() bool { return ref.matched }
-
-// VetSuiteRef returns the reference denoted by an explicit -vet
-// flag of go test: the members of the vet suite with the specified
-// names, or all of them if names is nil. (Without the flag, go test's
-// default checks are declared by GOROOT/src/go.vet, and other go.vet
-// files of the standard library.)
-func VetSuiteRef(names []string) *VetRef {
-	var members []string
-	if names == nil {
-		members = []string{"*"}
-	}
-	for _, name := range names {
-		// cmd/vet accepts some legacy names (see analysisflags).
-		if legacy, ok := vetLegacyNames[name]; ok {
-			name = legacy
-		}
-		if !slices.Contains(members, name) {
-			members = append(members, name)
-		}
-	}
-	return &VetRef{
-		// fake "enable global vet.Suite[...]" decl
-		Decl: &vetfile.Decl{
-			Enable:  true,
-			Scope:   "global",
-			Var:     vetfile.Var{PkgPath: analysisVetPackage, Name: "Suite"},
-			Members: members,
-		},
-	}
-}
-
-// vetLegacyNames maps the legacy names of vet analyzers, which the
-// -vet flag of go test accepts for compatibility with cmd/vet, to
-// their names.
-//
-// TODO(adonovan): it may be time to retire these old names.
-var vetLegacyNames = map[string]string{
-	"bool":       "bools",
-	"buildtags":  "buildtag",
-	"methods":    "stdmethods",
-	"rangeloops": "loopclosure",
-}
 
 // AnalysisToolPackage returns a synthesized main package for an
 // analysis tool and the source of its sole file. The tool contains
@@ -164,14 +119,14 @@ var vetLegacyNames = map[string]string{
 // The package of each positive reference must load. A reference
 // whose package does not load is reported at each declaration that
 // uses it, and dropped. (Whether the package declares the variable
-// is discovered only if the tool fails to compile.)
+// is discovered only when the tool is compiled; see
+// AnalysisToolSource.)
 //
 // A negated variable is linked only if its package is already in the
 // import closure of the packages of the positive references, since
-// otherwise there is nothing for the negation to match. The package
-// of a negation that is not linked must still resolve against the
-// build list, unless the negation textually matched a positive
-// reference.
+// otherwise there is nothing for the negation to match. A negation
+// that is not linked has no effect: its package is neither loaded nor
+// checked, so a misspelled one goes unreported.
 //
 // A disable by name is not linked, and needs no checks.
 //
@@ -203,89 +158,6 @@ func AnalysisToolPackage(ld *modload.Loader, ctx context.Context, opts PackageOp
 	stk.Push(ImportInfo{Pkg: "analysistool"})
 	defer stk.Pop()
 
-	// Load the driver and the packages of positive references.
-	// Standard packages are loaded directly. Others are loaded as
-	// if named on the command line, so that they are added to the
-	// module loader's package graph. Either way, they are exempt
-	// from the rule for internal packages.
-	//
-	// TODO(adonovan): loading non-standard packages calls
-	// modload.LoadPackages again, which mutates state shared with
-	// the rest of the command, with observable consequences:
-	//
-	//  - It exits if errors have already been reported
-	//    (base.ExitIfErrors). So if any package under test failed
-	//    setup, or any go.vet file has an error, go test exits
-	//    here, having built and run no tests, and reports nothing
-	//    but those errors.
-	//
-	//  - It replaces the loader's package graph and requirements
-	//    with those of these packages, so a later lookup of a
-	//    package under test (or of its imports) would fail. For now,
-	//    nothing in go test loads packages after this point.
-	//
-	//  - It marks these packages as named on the command line, so
-	//    pattern-less -gcflags and -asmflags apply to them. As
-	//    Packages are shared, that changes the build of the tests
-	//    that import them, too.
-	//
-	// (So packages are loaded in batches, not one at a time.)
-	// The fix is for the module loader to load the analyzer
-	// packages along with the packages under test, or to extend its
-	// package graph without replacing it.
-	pkgs := make(map[string]*Package)
-	load := func(paths []string) {
-		var missing []string
-		for _, path := range paths {
-			if _, ok := pkgs[path]; ok {
-				continue
-			}
-			if search.IsStandardImportPath(path) {
-				pkgs[path], _ = loadImport(ld, ctx, opts, nil, path, "", nil, &stk, nil, 0)
-			} else {
-				missing = append(missing, path)
-			}
-		}
-		if len(missing) > 0 {
-			for _, p1 := range PackagesAndErrors(ld, ctx, opts, missing) {
-				pkgs[p1.ImportPath] = p1
-			}
-		}
-	}
-	var positive, negative []*VetRef
-	for _, ref := range refs {
-		if ref.Decl.Enable {
-			positive = append(positive, ref)
-		} else {
-			negative = append(negative, ref)
-		}
-	}
-	load(append([]string{AnalysisToolDriver}, refPkgPaths(positive)...))
-
-	// checkRef reports whether the package of the reference loaded
-	// without error and is importable, recording a problem if not.
-	// It does not check that the package declares the variable,
-	// which would require parsing the whole package: a missing
-	// variable makes the analysis tool fail to compile. Nor does it
-	// check the variable's type, which is checked by the analysis
-	// tool.
-	checkRef := func(ref *VetRef) bool {
-		path := ref.Decl.Var.PkgPath
-		var msg string
-		switch p := pkgs[path]; {
-		case p == nil:
-			msg = fmt.Sprintf("cannot find package %s", path)
-		case p.Error != nil:
-			msg = fmt.Sprintf("cannot load package %s: %v", path, p.Error)
-		case p.Name == "main":
-			msg = fmt.Sprintf("package %s is a program, not an importable package", path)
-		default:
-			return true
-		}
-		ref.Problems = append(ref.Problems, msg)
-		return false
-	}
-
 	// importClosure is the import closure of the packages of the
 	// linked positive references.
 	importClosure := make(map[string]bool)
@@ -301,38 +173,67 @@ func AnalysisToolPackage(ld *modload.Loader, ctx context.Context, opts PackageOp
 
 	// Pass 1: enable
 	//
-	// Check the positive references, and link the variables of the
-	// valid ones. (checkRef depends only on the package, so all
-	// references to one variable succeed or fail together.)
-	linked := make(map[vetfile.Var]bool) // set of variables to link
-	for _, ref := range positive {
-		if !checkRef(ref) {
+	// Load the package of each positive reference, exempt from the
+	// rule for internal packages. go test loads the packages under
+	// test following the module-loading edges of go.vet files (see
+	// PackageOpts.ModVetFileEdges), so the packages of the
+	// references are already in the module loader's package graph.
+	//
+	// Check that the package loaded without error and is
+	// importable, recording a problem if not, and link the
+	// variables of the valid references. (The check depends only
+	// on the package, so all references to one variable succeed or
+	// fail together.)
+	//
+	// The check does not include whether the package declares the
+	// variable, which would require parsing the whole package: a
+	// missing variable makes the analysis tool fail to compile,
+	// with an error at the declaration (see AnalysisToolSource).
+	// Nor does it check the variable's type, which is checked by
+	// the analysis tool.
+	var (
+		pkgs   = make(map[string]*Package)     // loaded packages, by path
+		linked = make(map[vetfile.Var]*VetRef) // linked variable -> its first reference
+	)
+	link := func(ref *VetRef) {
+		if linked[ref.Decl.Var] == nil {
+			linked[ref.Decl.Var] = ref
+		}
+	}
+	for _, ref := range refs {
+		if !ref.Decl.Enable {
 			continue
 		}
-		linked[ref.Decl.Var] = true
-		visit(pkgs[ref.Decl.Var.PkgPath])
+		path := ref.Decl.Var.PkgPath
+		p, ok := pkgs[path]
+		if !ok {
+			p, _ = loadImport(ld, ctx, opts, nil, path, "", nil, &stk, nil, 0)
+			pkgs[path] = p
+		}
+		var msg string
+		switch {
+		case p.Error != nil:
+			msg = fmt.Sprintf("cannot load package %s: %v", path, p.Error)
+		case p.Name == "main":
+			msg = fmt.Sprintf("package %s is a program, not an importable package", path)
+		}
+		if msg != "" {
+			ref.Problems = append(ref.Problems, msg)
+			continue
+		}
+		link(ref)
+		visit(p)
 	}
 
 	// Pass 2: disable
 	//
-	// Link the negative references in the (now complete) import closure.
-	// The package of each other negation must resolve (against the build list),
-	// unless the negation textually matched a positive reference.
-	// (Those packages are loaded in a single batch; see load.)
-	var unlinked []*VetRef
-	for _, ref := range negative {
-		switch {
-		case ref.ByName():
-			// applied by name in the dynamic stage
-		case importClosure[ref.Decl.Var.PkgPath]:
-			linked[ref.Decl.Var] = true
-		case !ref.Matched():
-			unlinked = append(unlinked, ref)
+	// Link the negative references in the (now complete) import
+	// closure. Any other negation has nothing to match, so has no
+	// effect. (A disable by name is applied in the dynamic stage.)
+	for _, ref := range refs {
+		if !ref.Decl.Enable && !ref.ByName() && importClosure[ref.Decl.Var.PkgPath] {
+			link(ref)
 		}
-	}
-	load(refPkgPaths(unlinked))
-	for _, ref := range unlinked {
-		checkRef(ref)
 	}
 
 	// The main package imports the driver and the packages of the
@@ -369,50 +270,62 @@ func AnalysisToolPackage(ld *modload.Loader, ctx context.Context, opts PackageOp
 		}
 	}
 
-	return pmain, AnalysisToolSource(maps.Keys(linked))
-}
-
-// refPkgPaths returns the sorted package paths of the variables of
-// the specified references, without duplicates.
-func refPkgPaths(refs []*VetRef) []string {
-	var paths []string
-	for _, ref := range refs {
-		paths = append(paths, ref.Decl.Var.PkgPath)
-	}
-	slices.Sort(paths)
-	return slices.Compact(paths)
+	return pmain, AnalysisToolSource(linked)
 }
 
 // AnalysisToolSource returns the source of the main package of an
-// analysis tool that links the specified variables.
-func AnalysisToolSource(vars iter.Seq[vetfile.Var]) []byte {
-	var imps, entries bytes.Buffer
-	pkgname := make(map[string]string) // pkgpath -> import name
+// analysis tool that links the specified variables. The source must
+// be saved as analysistool.go.
+//
+// The entry of each variable is preceded by a //line directive giving
+// the position of the specified reference to it (in practice, its
+// first, so an enable if there is one), so that the compiler reports
+// a problem with the reference, such as a missing variable, at its
+// declaration in a go.vet file. (Other references to the variable go
+// unreported until the first is fixed.)
+//
+// If the package of a reference fails to compile, the compiler reports
+// its errors, but nothing reports the reference.
+func AnalysisToolSource(vars map[vetfile.Var]*VetRef) []byte {
 	// The variables are in order of qualified name (see
 	// gotestchecker.Main).
 	byName := func(x, y vetfile.Var) int {
 		return strings.Compare(x.String(), y.String())
 	}
-	for _, v := range slices.SortedFunc(vars, byName) {
-		name, ok := pkgname[v.PkgPath]
-		if !ok {
-			name = fmt.Sprintf("a%d", len(pkgname))
+	sorted := slices.SortedFunc(maps.Keys(vars), byName)
+
+	var buf bytes.Buffer
+	fmt.Fprintf(&buf, "// Code generated by go test. DO NOT EDIT.\n\npackage main\n\nimport (\n\t%q\n", AnalysisToolDriver)
+	pkgname := make(map[string]string) // pkgpath -> import name
+	for _, v := range sorted {
+		if _, ok := pkgname[v.PkgPath]; !ok {
+			name := fmt.Sprintf("a%d", len(pkgname))
 			pkgname[v.PkgPath] = name
-			fmt.Fprintf(&imps, "\t%s %q\n", name, v.PkgPath)
+			fmt.Fprintf(&buf, "\t%s %q\n", name, v.PkgPath)
 		}
-		fmt.Fprintf(&entries, "\t\t{%q, %s.%s},\n", v.String(), name, v.Name)
 	}
-	return fmt.Appendf(nil, `// Code generated by go test. DO NOT EDIT.
+	buf.WriteString(")\n\nfunc main() {\n\tgotestchecker.Main({\n")
 
-package main
-
-import (
-	%q
-%s)
-
-func main() {
-	gotestchecker.Main({
-%s	})
-}
-`, AnalysisToolDriver, imps.Bytes(), entries.Bytes())
+	// directive writes a //line directive for the next line.
+	directive := func(file string, line int) {
+		fmt.Fprintf(&buf, "//line %s:%d\n", file, line)
+	}
+	for _, v := range sorted {
+		// A relative file name is relative to the
+		// directory of analysistool.go, so the
+		// directive needs an absolute one.
+		ref := vars[v]
+		file := ref.Decl.Filename()
+		if !filepath.IsAbs(file) {
+			file = filepath.Join(base.Cwd(), file)
+		}
+		directive(file, ref.Decl.Pos.Line)
+		fmt.Fprintf(&buf, "\t\t{%q, %s.%s},\n", v.String(), pkgname[v.PkgPath], v.Name)
+	}
+	if len(sorted) > 0 {
+		// Position the rest at its lines of analysistool.go.
+		directive("analysistool.go", bytes.Count(buf.Bytes(), []byte("\n"))+2)
+	}
+	buf.WriteString("\t})\n}\n")
+	return buf.Bytes()
 }

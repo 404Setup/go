@@ -14,6 +14,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +23,7 @@ import (
 type toolWorkerPool struct {
 	mu     sync.Mutex
 	closed bool
+	limit  int
 	sem    chan struct{}
 	idle   map[string][]*toolWorker
 }
@@ -59,10 +61,12 @@ func (b *Builder) getToolWorkerPool() *toolWorkerPool {
 	b.id.Lock()
 	defer b.id.Unlock()
 	if b.compileWorkers == nil {
-		limit := max(cfg.BuildP*2, 4)
+		cpus := max(runtime.NumCPU(), 1)
+		limit := max(min(cfg.BuildP, cpus), 2)
 		b.compileWorkers = &toolWorkerPool{
-			sem:  make(chan struct{}, limit),
-			idle: make(map[string][]*toolWorker),
+			limit: limit,
+			sem:   make(chan struct{}, limit),
+			idle:  make(map[string][]*toolWorker),
 		}
 	}
 	return b.compileWorkers
@@ -165,6 +169,7 @@ func (p *toolWorkerPool) release(w *toolWorker, healthy bool) {
 		}
 		return
 	}
+	var evicted *toolWorker
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -174,8 +179,28 @@ func (p *toolWorkerPool) release(w *toolWorker, healthy bool) {
 		}
 		return
 	}
+	totalIdle := 0
+	for _, list := range p.idle {
+		totalIdle += len(list)
+	}
+	if p.limit > 0 && totalIdle >= p.limit {
+		for k, list := range p.idle {
+			if len(list) > 0 {
+				evicted = list[0]
+				if len(list) == 1 {
+					delete(p.idle, k)
+				} else {
+					p.idle[k] = list[1:]
+				}
+				break
+			}
+		}
+	}
 	p.idle[w.key] = append(p.idle[w.key], w)
 	p.mu.Unlock()
+	if evicted != nil {
+		evicted.close()
+	}
 	if p.sem != nil {
 		<-p.sem
 	}

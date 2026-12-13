@@ -124,23 +124,26 @@ import (
 // the [StartCPUProfile] and [StopCPUProfile] functions, because it streams
 // output to a writer during profiling.
 //
-// # Procmem profile
+// # Process memory profile
 //
-// The procmem profile breaks down the process's resident set size (RSS) into Go
-// and non-Go memory. Go memory is further split into the heap, stacks, and
-// runtime metadata, using the runtime's memory metrics (see [runtime/metrics]).
-// The heap includes sampled live objects, as well as dead objects the most
-// recently completed garbage collection found unreachable. Both are attributed
-// to the allocation stacks of sampled objects, scaled to match the runtime's
-// heap metrics.
+// The process memory (procmem) profile breaks down the process's memory usage
+// into Go and non-Go memory. Go memory is taken from the runtime's memory
+// metrics (see [runtime/metrics]) and split into the heap, stacks, and runtime
+// metadata. The heap includes sampled live objects, as well as dead objects the
+// most recently completed garbage collection found unreachable. Both are
+// attributed to the allocation stacks of sampled objects, scaled to match the
+// runtime's heap metrics.
 //
 // The live heap portion of this profile is equivalent to the inuse_space
 // portion of the heap profile described below.
 //
-// Non-Go memory, such as memory allocated by C libraries, is estimated as RSS
-// minus Go memory and is only reported where RSS is available (currently
-// Linux and Darwin). On Linux, it is further split into file-backed and shared
-// memory, and anonymous memory.
+// Non-Go memory, such as memory allocated by C libraries, is estimated using
+// OS memory statistics (currently resident set size, RSS, on Linux and Darwin),
+// so the profile typically totals RSS. On Linux, it is further split into
+// file-backed/shared memory and anonymous memory. Because the runtime's Go
+// memory metrics can include non-resident pages, Go memory may occasionally
+// exceed the OS measurement; in that case, the estimated non-Go portion is
+// omitted and a warning comment is added to the profile.
 //
 // The breakdown is expressed as virtual frames at the root of each sample,
 // such as [Go Memory] and [Non-Go Memory]. Their names and structure are
@@ -675,21 +678,19 @@ func writeHeapInternal(w io.Writer, debug int, defaultSampleType string) error {
 	// and also try again if we're very unlucky.
 	// The loop should only execute one iteration in the common case.
 	var p []profilerecord.MemProfileRecord
-	var metrics profilerecord.MemProfileMetrics
 	n, ok := pprof_memProfileInternal(nil, true, nil)
 	for {
 		// Allocate room for a slightly bigger profile,
 		// in case a few more entries have been added
 		// since the call to MemProfile.
 		p = make([]profilerecord.MemProfileRecord, n+50)
-		n, ok = pprof_memProfileInternal(p, true, &metrics)
+		n, ok = pprof_memProfileInternal(p, true, nil)
 		if ok {
 			p = p[0:n]
 			break
 		}
 		// Profile grew; try again.
 	}
-	_ = metrics // reserved for future use by the procmem profile
 
 	if debug == 0 {
 		return writeHeapProto(w, p, int64(runtime.MemProfileRate), defaultSampleType)
@@ -1094,5 +1095,5 @@ func pprof_fpunwindExpand(dst, src []uintptr) int
 //go:linkname pprof_makeProfStack runtime.pprof_makeProfStack
 func pprof_makeProfStack() []uintptr
 
-//go:linkname pprof_setCPUProfileRate runtime.pprof_setCPUProfileRate
+//go:linknamestd pprof_setCPUProfileRate runtime.pprof_setCPUProfileRate
 func pprof_setCPUProfileRate(hz int)

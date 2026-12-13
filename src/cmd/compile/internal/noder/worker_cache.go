@@ -11,7 +11,7 @@ import (
 	"os"
 )
 
-const maxWorkerExportCacheBytes = 96 << 20
+const maxWorkerExportCacheBytes = 32 << 20
 
 type workerExportEntry struct {
 	size      int64

@@ -19,6 +19,7 @@ import (
 	"internal/abi"
 	"internal/bytealg"
 	"internal/goarch"
+	"internal/runtime/sys"
 	"iter"
 	"runtime"
 	"strconv"
@@ -334,8 +335,9 @@ const (
 //go:fix inline
 const Ptr = Pointer
 
-// uncommonType is present only for defined types or types with methods
-// (if T is a defined type, the uncommonTypes for T and *T have methods).
+// uncommonType is present only for defined types, types with methods
+// (if T is a defined type, the uncommonTypes for T and *T have methods),
+// and types with uncommon flags (e.g., abi.UFlagNotInHeap).
 // When present, the uncommonType struct immediately follows the
 // abi.Type struct in memory.
 // The abi.TFlagUncommon indicates the presence of uncommonType.
@@ -950,8 +952,10 @@ func (t *rtype) OverflowUint(x uint64) bool {
 
 func (t *rtype) CanSeq() bool {
 	switch t.Kind() {
-	case Int8, Int16, Int32, Int64, Int, Uint8, Uint16, Uint32, Uint64, Uint, Uintptr, Array, Slice, Chan, String, Map:
+	case Int8, Int16, Int32, Int64, Int, Uint8, Uint16, Uint32, Uint64, Uint, Uintptr, Array, Slice, String, Map:
 		return true
+	case Chan:
+		return t.ChanDir() != SendDir
 	case Func:
 		return canRangeFunc(&t.t, 1)
 	case Pointer:
@@ -1542,9 +1546,14 @@ func (t *rtype) ptrTo() *abi.Type {
 		return &pi.Type
 	}
 
-	// Create a new ptrType starting with the description
-	// of an *unsafe.Pointer.
+	// Create a new ptrType starting with the description of a pointer
+	// type the compiler made: *unsafe.Pointer, or, for a not-in-heap
+	// element, a pointer to a not-in-heap type, which the compiler lays
+	// out differently (it is not a GC pointer and is not direct-iface).
 	var iptr any = (*unsafe.Pointer)(nil)
+	if at.NotInHeap() {
+		iptr = (*sys.NotInHeap)(nil)
+	}
 	prototype := *(**ptrType)(unsafe.Pointer(&iptr))
 	pp := *prototype
 
@@ -1954,6 +1963,10 @@ func ChanOf(dir ChanDir, t Type) Type {
 	if typ.Size_ >= 1<<16 {
 		panic("reflect.ChanOf: element size too large")
 	}
+	// A channel allocates its elements. Check before looking in
+	// known types, so that no channel type with such an element
+	// type is usable, whether or not it is linked into the binary.
+	mustBeAllocatable("ChanOf of type", typ)
 
 	// Look in known types.
 	var s string
@@ -2268,8 +2281,13 @@ func SliceOf(t Type) Type {
 		}
 	}
 
-	// Make a slice type.
+	// Make a slice type, starting with the description of a slice type
+	// the compiler made. The data pointer of a slice of a not-in-heap
+	// type is not a GC pointer.
 	var islice any = ([]unsafe.Pointer)(nil)
+	if typ.NotInHeap() {
+		islice = ([]sys.NotInHeap)(nil)
+	}
 	prototype := *(**sliceType)(unsafe.Pointer(&islice))
 	slice := *prototype
 	slice.TFlag = 0
@@ -2295,6 +2313,11 @@ var structLookupCache struct {
 
 type structTypeUncommon struct {
 	structType
+	u uncommonType
+}
+
+type arrayTypeUncommon struct {
+	arrayType
 	u uncommonType
 }
 
@@ -2380,6 +2403,7 @@ func StructOf(fields []StructField) Type {
 		size       uintptr
 		typalign   uint8
 		comparable = true
+		notInHeap  = false
 		methods    []abi.Method
 
 		fs   = make([]structField, len(fields))
@@ -2402,6 +2426,10 @@ func StructOf(fields []StructField) Type {
 		}
 		f, fpkgpath := runtimeStructField(field)
 		ft := f.Typ
+		if ft.NotInHeap() {
+			// A struct with a not-in-heap field is not-in-heap.
+			notInHeap = true
+		}
 		if fpkgpath != "" {
 			if pkgpath == "" {
 				pkgpath = fpkgpath
@@ -2591,6 +2619,9 @@ func StructOf(fields []StructField) Type {
 	ut.Mcount = uint16(len(methods))
 	ut.Xcount = ut.Mcount
 	ut.Moff = uint32(unsafe.Sizeof(uncommonType{}))
+	if notInHeap {
+		ut.Flags |= abi.UFlagNotInHeap
+	}
 
 	if len(fs) > 0 {
 		repr = append(repr, ' ')
@@ -2668,7 +2699,9 @@ func StructOf(fields []StructField) Type {
 	typ.Align_ = typalign
 	typ.FieldAlign_ = typalign
 	typ.PtrToThis = 0
-	if len(methods) > 0 {
+	if len(methods) > 0 || notInHeap {
+		// The uncommonType is always allocated, but is only
+		// marked present if it holds something.
 		typ.TFlag |= abi.TFlagUncommon
 	}
 
@@ -2800,8 +2833,22 @@ func ArrayOf(length int, elem Type) Type {
 	// Make an array type.
 	var iarray any = [1]unsafe.Pointer{}
 	prototype := *(**arrayType)(unsafe.Pointer(&iarray))
-	array := *prototype
-	array.TFlag = typ.TFlag & abi.TFlagRegularMemory
+	// An array of a not-in-heap type is not-in-heap, whatever its
+	// length. That is recorded in an uncommonType, which follows
+	// the arrayType in memory.
+	tflag := typ.TFlag & abi.TFlagRegularMemory
+	var array *arrayType
+	if typ.NotInHeap() {
+		t := new(arrayTypeUncommon)
+		t.u.Moff = uint32(unsafe.Sizeof(uncommonType{}))
+		t.u.Flags = abi.UFlagNotInHeap
+		array = &t.arrayType
+		tflag |= abi.TFlagUncommon
+	} else {
+		array = new(arrayType)
+	}
+	*array = *prototype
+	array.TFlag = tflag
 	array.Str = resolveReflectName(newName(s, "", false, false))
 	array.Hash = fnv1(typ.Hash, '[')
 	for n := uint32(length); n > 0; n >>= 8 {

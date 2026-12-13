@@ -87,8 +87,8 @@ func runCompileOnce(archInit func(*ssagen.ArchInfo)) (exitCode int) {
 // JSON responses containing the exit code and captured stdout/stderr to stdout.
 func RunWorker(archInit func(*ssagen.ArchInfo)) {
 	if os.Getenv("GOGC") == "" && os.Getenv("GOMEMLIMIT") == "" {
-		debug.SetGCPercent(800)
-		debug.SetMemoryLimit(1536 << 20)
+		debug.SetGCPercent(200)
+		debug.SetMemoryLimit(384 << 20)
 	}
 
 	base.WorkerMode = true

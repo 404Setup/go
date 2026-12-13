@@ -32,6 +32,7 @@ func TestRequestCopyNonContextFieldsComplete(t *testing.T) {
 		TransferEncoding: []string{"chunked"},
 		Close:            true,
 		Host:             "example.com",
+		Query:            url.Values{"q": {"1"}},
 		Form:             url.Values{"a": {"b"}},
 		PostForm:         url.Values{"c": {"d"}},
 		MultipartForm:    &multipart.Form{},
@@ -44,6 +45,8 @@ func TestRequestCopyNonContextFieldsComplete(t *testing.T) {
 		Pattern:          "POST /a",
 		pat:              &pattern{},
 		matches:          []string{"m1"},
+		server:           &Server{},
+		formParsed:       true,
 	}
 	sv := reflect.ValueOf(src).Elem()
 

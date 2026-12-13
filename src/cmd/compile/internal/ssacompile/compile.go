@@ -589,6 +589,8 @@ var passes = [...]ssa.Pass{
 	{Name: "regalloc", Fn: regalloc, Required: true},   // allocate int & float registers + stack slots
 	{Name: "loop rotate", Fn: loopRotate, SingleBlockSkip: true},
 	{Name: "trim", Fn: trim, SingleBlockSkip: true}, // remove empty blocks
+	// wasm structure must be last: it sets the final block order.
+	{Name: "wasm structure", Fn: wasmStructure},
 }
 
 // Double-check phase ordering constraints.
@@ -702,6 +704,9 @@ var passOrder = [...]constraint{
 	// known bits does a better job once prove cleaned up some always taken and never taken branches.
 	// known bits also relies on the output to be mostly topo-sorted (for recursion limit purposes) which prove does.
 	{"prove", "known bits"},
+	// wasm structure must run after every pass that changes blocks or their order.
+	{"trim", "wasm structure"},
+	{"loop rotate", "wasm structure"},
 }
 
 func PostCompile() {

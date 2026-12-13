@@ -529,7 +529,7 @@ func (c *DiskCache) OutputFile(out OutputID) string {
 // least youngGenDeleteAge (90 minutes) old regardless of generation. Since running go
 // commands refresh files they use every refreshInterval (20 minutes), both young and
 // tenured30m files in use are refreshed before their mtime reaches 80 minutes.
-// For more rationale, see https://go.dev/cl/XXXXX.
+// For more rationale, see https://go.dev/cl/864577.
 const (
 	mtimeInterval = 1 * time.Hour
 	trimInterval  = 24 * time.Hour
@@ -555,6 +555,10 @@ const (
 // a non-zero base because it does not delete young generation files early, and raising
 // the base after a daily trim would essentially lock in daily cache growth that was
 // not already trimmed.
+//
+// In addition, we also raise the baseline to twice the count of cached bytes added in any
+// single go command so that a very large build ends up with additional time and headroom
+// before a size triggered trim. (Later trim scans can lower base again as usual.)
 //
 // When base is 0 (due to a new or cleaned cache), a size triggered trim runs when the
 // estimate reaches defaultMinTarget (5 GiB).
@@ -757,6 +761,7 @@ func (c *DiskCache) addSizeLocked(delta int64) (st cacheSizeState, ok bool) {
 	st, _, ok = readSize(c.dir)
 	if ok && delta > 0 {
 		st.estimated = min(st.estimated+delta, maxSizeBound)
+		st.base = c.raiseBase(st.base, delta)
 		writeSizeLocked(c.dir, st)
 	}
 	return st, ok
@@ -764,7 +769,7 @@ func (c *DiskCache) addSizeLocked(delta int64) (st cacheSizeState, ok bool) {
 
 // targetSize returns the cache size threshold for the next size triggered trim.
 // Modeled lightly on GOGC, it scales with base: 1.5x up to 20 GiB and 1.25x above,
-// floored at c.sizeMinTarget. For more rationale, see https://go.dev/cl/XXXXX.
+// floored at c.sizeMinTarget. For more rationale, see https://go.dev/cl/864577.
 // TODO(thepudds): consider smoothing out 1.5x to 1.25x transition, but not critical and important to have two growth factors.
 func (c *DiskCache) targetSize(base int64) int64 {
 	const high = 20 << 30
@@ -772,6 +777,16 @@ func (c *DiskCache) targetSize(base int64) int64 {
 		return max(c.sizeMinTarget, base+base/4)
 	}
 	return max(c.sizeMinTarget, base+base/2)
+}
+
+// raiseBase returns a base that is at least twice the bytes added if
+// that would increase the current target.
+func (c *DiskCache) raiseBase(base, added int64) int64 {
+	newBase := 2 * min(added, maxSizeBound/2)
+	if c.targetSize(newBase) > c.targetSize(base) {
+		return newBase
+	}
+	return base
 }
 
 // lowDiskBytes is the low disk threshold, unless 5% of the file system is smaller.
@@ -952,6 +967,7 @@ func (c *DiskCache) trim(youngGenAsOf time.Time) error {
 
 	var (
 		walk     bool
+		added    int64          // sampled bytes this command added to size.txt
 		sizeTrim bool           // size triggered trim (daily 5 day trim only if neither this nor lowDisk)
 		lowDisk  bool           // low disk triggered trim, ignoring tenure
 		free     int64          // bytes available on a nearly full disk (lowDisk only)
@@ -960,7 +976,7 @@ func (c *DiskCache) trim(youngGenAsOf time.Time) error {
 		before   cacheSizeState // size.txt state before the scan
 	)
 	err := c.withTrimLock(func(trimFile *lockedfile.File) {
-		added := c.takeSampledAdded()
+		added = c.takeSampledAdded()
 		if isInterrupted() {
 			if added > 0 {
 				c.addSizeLocked(added)
@@ -1029,7 +1045,10 @@ func (c *DiskCache) trim(youngGenAsOf time.Time) error {
 			return false
 		}
 	}
-	limit := 8 // lower cap outside Linux for small fd limits
+	// Pick how much concurrency we'll use to scan/trim, with a lower limit for non-Linux.
+	// macOS in particular has had general file scanning scalability problems in the past, such as:
+	//   https://gregoryszorc.com/blog/2018/10/29/global-kernel-locks-in-apfs/
+	limit := 8
 	if runtime.GOOS == "linux" {
 		limit = 32
 	}
@@ -1068,6 +1087,8 @@ func (c *DiskCache) trim(youngGenAsOf time.Time) error {
 			// Daily trim does not delete young files early, so do not raise base.
 			base = min(base, before.base)
 		}
+		// Raise base again if needed for the bytes this command added.
+		base = c.raiseBase(base, added)
 		// Keep any bytes that other go commands added during the scan.
 		if sizeOK {
 			if st, _, ok := readSize(c.dir); ok {

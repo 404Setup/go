@@ -273,11 +273,11 @@ func TestParseFormEdgeCases(t *testing.T) {
 			if err := r.ParseForm(); !errors.Is(err, mime.ErrInvalidMediaParameter) {
 				t.Errorf("body=%q: err = %v, want ErrInvalidMediaParameter", body, err)
 			}
-			if body == "k=v" && r.PostForm.Get("k") != "v" {
-				t.Errorf("body=%q: PostForm = %v, want k=v", body, r.PostForm)
+			if len(r.PostForm) != 0 {
+				t.Errorf("body=%q: PostForm = %v, want empty", body, r.PostForm)
 			}
 		}
-		// Size error overrides media parameter error, matching upstream parsePostForm.
+		// Invalid media parameter fails before reading the request body.
 		tooLarge := strings.Repeat("a", (10<<20)+1)
 		r := &Request{
 			Method: "POST",
@@ -285,8 +285,8 @@ func TestParseFormEdgeCases(t *testing.T) {
 			Header: Header{"Content-Type": {"application/x-www-form-urlencoded; bad=1=2"}},
 			Body:   io.NopCloser(strings.NewReader(tooLarge)),
 		}
-		if err := r.ParseForm(); err == nil || !strings.Contains(err.Error(), "POST too large") {
-			t.Errorf("oversized body with bad media param: err = %v, want POST too large", err)
+		if err := r.ParseForm(); !errors.Is(err, mime.ErrInvalidMediaParameter) {
+			t.Errorf("oversized body with bad media param: err = %v, want ErrInvalidMediaParameter", err)
 		}
 	})
 

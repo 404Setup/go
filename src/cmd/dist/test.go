@@ -834,8 +834,8 @@ func (t *tester) registerTests() {
 			env:     []string{"GOEXPERIMENT=" + goexperiments("simd")},
 			pkg:     "simd",
 		})
-		// simd/archsimd supports amd64, arm64, and wasm.
-		archsimdSupported := goarch == "amd64" || goarch == "arm64" || goarch == "wasm"
+		// simd/archsimd supports amd64, arm64, wasm, and wasm32.
+		archsimdSupported := goarch == "amd64" || goarch == "arm64" || goarch == "wasm" || goarch == "wasm32"
 		if archsimdSupported {
 			t.registerTest("GOEXPERIMENT=simd go test simd/archsimd/...", &goTest{
 				variant: "simd",
@@ -1391,7 +1391,6 @@ func (t *tester) internalLinkPIE() bool {
 	}
 	switch goos + "-" + goarch {
 	case "darwin-amd64", "darwin-arm64",
-		"freebsd-amd64",
 		"linux-amd64", "linux-arm64", "linux-loong64", "linux-ppc64", "linux-ppc64le", "linux-s390x",
 		"android-arm64",
 		"windows-amd64", "windows-386", "windows-arm64":

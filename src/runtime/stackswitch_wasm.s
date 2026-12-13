@@ -180,18 +180,20 @@ TEXT wasm_resume(SB), NOSPLIT, $0
 // runtime.goexit at its entry (PC_B == 0), not at runtime.goexit+PCQuantum,
 // which is past goexit's leading NOP, mid-function. goexit ends the
 // goroutine as on other architectures, through goexit1 and mcall(goexit0);
-// it unwinds back here (returning 1) when the continuation is reused or
-// the scheduler pauses (see RESUME_AFTER_G0).
+// it unwinds back here (returning 1) when the continuation is reused (see
+// RESUME_AFTER_G0). Any other normal return calls wasmBadExportReturn (while
+// g runs a //go:wasmexport call) or wasmBadReturn.
 //
 // If the function returns non-zero (an unwind), or after runtime.goexit
 // returns, wasm_goentry suspends on $yield if PAUSE != 0. Then it restarts
-// at g.sched.pc: at its entry for a goroutine that reuses this continuation
-// or resumes from the host, or mid-function for a recovered panic, whose
-// recovering frame resumes at its deferreturn call (PC_B != 0). Each
-// function entered mid-function returns normally to its caller's resume
-// point, which wasm_goentry calls in turn since the caller's Wasm frame is
-// gone. That is the only normal return allowed other than to the active
-// //go:wasmexport wrapper or goexit; any other calls wasmBadReturn.
+// at g.sched.pc, at its entry: for a goroutine that reuses this
+// continuation, one that resumes from the host, or one that restarts at
+// wasmGoexit0 (wasmPendingGoexit). A recovered panic never unwinds to here:
+// the unwind stops at the recovering frame (see RESUME_AFTER_G0), or the
+// recovery waits for the host to return to the recovering frame's
+// continuation (see wasmHostLevel). If a recovered panic's unwind reaches
+// here, wasmBadUnwind throws. Continuations never return normally: they
+// suspend for reuse (see wasmContFree) or are destroyed by $exit.
 TEXT wasm_goentry(SB), NOSPLIT, $0
 entry:
 	Loop
@@ -205,10 +207,8 @@ entry:
 			CALLNORESUME runtime·wasmBadG(SB)
 		End
 
-		// R0 = the PC to call; R1 = 1 once a recovered panic restarted
-		// the goroutine mid-function.
+		// R0 = the PC to call.
 		MOVD g_sched+gobuf_pc(g), R0
-		MOVD $0, R1
 
 		// A goroutine starts (or resumes from the host) only at a function
 		// entry: its PC_B is 0, and its PC is non-zero.
@@ -226,131 +226,111 @@ entry:
 
 	done:
 		Block
-		loop:
-			Loop
-				// Push PC_B and PC_F of R0.
-				Get R0
-				I32WrapI64
-				I32Const $0xffff
-				I32And // PC_B
+			// Push entry PC_B (0, checked above) and PC_F of R0.
+			I32Const $0 // PC_B
+			Get R0
+			I64Const $16
+			I64ShrU
+			I32WrapI64 // PC_F
 
+			// Type 0 is wasm.GoFuncTypeIndex, (PC_B i32) -> (i32).
+			CallIndirect $0
+			I32Eqz
+			If
+				// A normal return. RET added 8 to SP: the return PC is
+				// at -8(SP).
+				Get SP
+				I32Const $8
+				I32Sub
+				I64Load $0
+				Set R0
+
+				// If it returns to the wrapper of the active
+				// //go:wasmexport call, mark the call done and suspend
+				// with PAUSE set so wasm_host_loop returns to
+				// wasm_export_call (and then the wrapper). The next
+				// resume restarts at g.sched.pc.
 				Get R0
 				I64Const $16
 				I64ShrU
 				I32WrapI64 // PC_F
-
-				// Type 0 is wasm.GoFuncTypeIndex, (PC_B i32) -> (i32).
-				CallIndirect $0
-				I32Eqz
+				I32Const $runtime·wasmExportStop(SB)
+				I32Load $0
+				I32Eq
 				If
-					// A normal return. RET added 8 to SP: the return
-					// PC is at -8(SP).
+					// Export calls must return in LIFO order: check that g
+					// and the wrapper's SP offset (g.stack.hi - (SP - 8))
+					// match the active call (see wasmExportStop).
+					I64Load (g_stack+stack_hi)(g)
+					I32WrapI64
 					Get SP
 					I32Const $8
 					I32Sub
-					I64Load $0
-					Set R0
-
-					// If it returns to the wrapper of the active
-					// //go:wasmexport call, mark the call done and suspend
-					// with PAUSE set so wasm_host_loop returns to
-					// wasm_export_call (and then the wrapper). The next
-					// resume restarts at g.sched.pc.
-					Get R0
-					I64Const $16
-					I64ShrU
-					I32WrapI64 // PC_F
-					I32Const $runtime·wasmExportStop(SB)
+					I32Sub
+					I32Const $runtime·wasmExportSP(SB)
 					I32Load $0
-					I32Eq
-					If
-						// Export calls must return in LIFO order: check that g
-						// and the wrapper's SP offset (g.stack.hi - (SP - 8))
-						// match the active call (see wasmExportStop).
-						I64Load (g_stack+stack_hi)(g)
-						I32WrapI64
-						Get SP
-						I32Const $8
-						I32Sub
-						I32Sub
-						I32Const $runtime·wasmExportSP(SB)
-						I32Load $0
-						I32Ne
-						Get g
-						I32Const $runtime·wasmExportG(SB)
-						I64Load $0
-						I64Ne
-						I32Or
-						If
-							CALLNORESUME runtime·wasmBadExportReturn(SB)
-						End
-						I32Const $runtime·wasmExportStop(SB)
-						I32Const $-1
-						I32Store $0
-						I32Const $1
-						Set PAUSE
-						Suspend $const_wasmYieldTag
-						Br entry
-					End
-
-					// If the goroutine's function returned to
-					// runtime.goexit+PCQuantum, the goroutine is done.
-					Get R0
-					I64Const $runtime·goexit(SB)
-					I64Const $1 // PCQuantum
-					I64Add
-					I64Eq
-					BrIf done
-
-					// TODO(#81963): drop this case once a recovered
-					// panic unwinds to the recovering frame. After a
-					// restart mid-function, continue at the caller's
-					// post-CALL resume point.
-					Get R1
-					I64Eqz
-					Get R0
-					I64Const $0xffff
-					I64And
-					I64Eqz
+					I32Ne
+					Get g
+					I32Const $runtime·wasmExportG(SB)
+					I64Load $0
+					I64Ne
 					I32Or
 					If
-						// While g runs a //go:wasmexport call, a return
-						// to another wrapper is out of order.
-						I32Load (g_wasmCont+wasmContPerG_exports)(g)
-						If
-							CALLNORESUME runtime·wasmBadExportReturn(SB)
-						End
-						CALLNORESUME runtime·wasmBadReturn(SB)
+						CALLNORESUME runtime·wasmBadExportReturn(SB)
 					End
-					Br loop
-				End
-
-				// Callees set PAUSE only when they unwind.
-				Get PAUSE
-				If
-					// Yield to wasm_scheduler_loop when pausing to the
-					// host.
+					I32Const $runtime·wasmExportStop(SB)
+					I32Const $-1
+					I32Store $0
+					I32Const $1
+					Set PAUSE
 					Suspend $const_wasmYieldTag
 					Br entry
 				End
 
-				// An unwind inside the continuation: another goroutine
-				// reuses it (PC_B == 0), or a recovered panic resumes
-				// mid-function (PC_B != 0).
-				MOVD g_sched+gobuf_pc(g), R0
+				// If the goroutine's function returned to
+				// runtime.goexit+PCQuantum, the goroutine is done.
 				Get R0
-				I64Const $0xffff
-				I64And
-				I64Eqz
-				BrIf entry
-				MOVD $1, R1
-				Br loop
+				I64Const $runtime·goexit(SB)
+				I64Const $1 // PCQuantum
+				I64Add
+				I64Eq
+				BrIf done
+
+				// Nothing else returns normally to here: a goroutine
+				// only restarts at a function entry. While g runs a
+				// //go:wasmexport call, a return to another wrapper is
+				// out of order.
+				I32Load (g_wasmCont+wasmContPerG_exports)(g)
+				If
+					CALLNORESUME runtime·wasmBadExportReturn(SB)
+				End
+				CALLNORESUME runtime·wasmBadReturn(SB)
 			End
+
+			// A recovered panic must not unwind to the continuation's
+			// root function (see wasmUnwindOff).
+			I32Const $runtime·wasmUnwindOff(SB)
+			I32Load $0
+			If
+				CALLNORESUME runtime·wasmBadUnwind(SB)
+			End
+
+			// On an unwind, PAUSE is set when pausing to the host.
+			Get PAUSE
+			If
+				// Yield to wasm_scheduler_loop when pausing to the host.
+				Suspend $const_wasmYieldTag
+			End
+
+			// Otherwise restart at g.sched.pc: another goroutine
+			// reuses this continuation, or gp restarts at
+			// wasmGoexit0 (wasmPendingGoexit).
+			Br entry
 		End
 
-		// The goroutine is done. goexit returns 1 when this continuation
-		// is reused for a new goroutine (which starts at entry) or when
-		// the scheduler pauses to the host.
+		// The goroutine is done. goexit returns 1 when this continuation is
+		// reused for a new goroutine (which starts at entry); the PAUSE
+		// check below is defensive.
 		I32Const $0 // entry PC_B
 		Call runtime·goexit(SB)
 		Drop
@@ -361,6 +341,26 @@ entry:
 		Br entry
 	End
 	UNDEF
+
+// wasm_unwind_stop is called by the recovering frame's unwind handler with
+// the PC it resumes at in R0. It clears wasmUnwindOff and checks that R0
+// equals wasmUnwindTarget (the PC runtime.recovery recorded), or throws.
+// The handler then runs the function's exit sequence (see
+// cmd/internal/obj/wasm.appendUnwindHandler).
+TEXT wasm_unwind_stop(SB), NOSPLIT, $0
+	I32Const $runtime·wasmUnwindOff(SB)
+	I32Const $0
+	I32Store $0
+
+	I32Const $runtime·wasmUnwindTarget(SB)
+	I64Load $0
+	Get R0
+	I64Ne
+	If
+		CALLNORESUME runtime·wasmBadUnwindStop(SB)
+	End
+
+	Return
 
 // POOL_CHECK throws if wasmContFree has no null slot, which wasmHostEnter's
 // reservations make impossible when wasm_host_loop pools a level's
@@ -430,19 +430,20 @@ entry:
 	POOL_INC
 
 // RESUME_AFTER_G0 (for morestack) and RESUME_AFTER_MCALL (for mcall) finish
-// a switch to g0 whose code unwound back here (via gogo or, on js,
-// runtime.exit). owner is the g that this Wasm stack belongs to; pc and goid
-// are owner.sched.pc and owner.goid saved before switching.
+// a switch to g0 whose code ended in gogo, which unwound back here. owner is
+// the g that this Wasm stack belongs to; pc and goid are owner.sched.pc and
+// owner.goid saved before switching.
 //
-// If PAUSE is set (runtime.exit on js), RESUME_AFTER_G0 returns 1 to keep
-// unwinding to wasm_goentry, which yields to wasm_scheduler_loop. Otherwise,
-// if gogo switched to another goroutine, it suspends this continuation,
-// which wasm_scheduler_loop stores in owner's slot and resumes when owner
-// runs again. In RESUME_AFTER_MCALL, if owner is still _Gdead, it first
-// pools this continuation with owner's slot (POOL_PUSH) so any goroutine may
-// reuse it (goexit0's scheduling may already have reused owner for a new
-// goroutine, which then resumes this continuation itself). morestack uses
-// RESUME_AFTER_G0, which omits pooling because goroutines die only in mcall.
+// PAUSE cannot reach these macros: runtime.exit throws $exit, and
+// runtime.pause runs only on non-g0 goroutines. If PAUSE is set anyway,
+// they call wasmBadPause. If gogo switched to another goroutine, it
+// suspends this continuation, which wasm_scheduler_loop stores in owner's
+// slot and resumes when owner runs again. In RESUME_AFTER_MCALL, if owner
+// is still _Gdead, it first pools this continuation with owner's slot
+// (POOL_PUSH) so any goroutine may reuse it (goexit0's scheduling may
+// already have reused owner for a new goroutine, which then resumes this
+// continuation itself). morestack uses RESUME_AFTER_G0, which omits
+// pooling because goroutines die only in mcall.
 //
 // A goroutine dies here in mcall(goexit0) (from runtime.goexit or
 // runtime.Goexit) or mcall(coroswitch_m) (coroutine exit): as on other
@@ -450,20 +451,34 @@ entry:
 // reuses this continuation, on owner or another g, it resumes it with a new
 // goid, so RESUME_AFTER_G0 returns 1 to unwind the dead frames to
 // wasm_goentry, which starts the new goroutine at g.sched.pc. Nothing
-// re-enters the dead frames.
+// re-enters the dead frames: their unwind handlers return 1, since
+// wasmUnwindOff is 0 (RESUME_SAME_G checks it and calls wasmBadUnwindOff
+// otherwise).
 //
-// If g.sched.pc changed (a recovered panic), RESUME_AFTER_G0 also returns 1
-// to unwind to wasm_goentry, which restarts at g.sched.pc. Otherwise it
-// falls through and the caller continues where owner switched.
+// If owner.sched.pc changed (a recovered panic), gogo has already set SP to
+// the recovering frame's SP. RESUME_AFTER_G0 saves SP, switches temporarily
+// to g0's stack to call wasmPrepareUnwind, restores g, and sets SP to
+// wasmUnwindSP. If the recovering frame is on this continuation,
+// wasmUnwindSP is the recovering frame's SP and it returns 1 to unwind the
+// frames above it (see wasmUnwindOff); callers' Wasm frames stay live. If
+// the recovering frame is on an outer continuation, below a host call into
+// Go, wasmUnwindSP is the host level's boundary SP and it suspends with PAUSE
+// set instead, so that the level's wasm_host_loop pools this continuation
+// and returns to the host with the recovery pending (see wasmHostLevel);
+// whoever reuses this continuation returns 1 to unwind it. Otherwise it
+// falls through, and the caller continues where owner switched.
 //
-// owner is a *g held in a Wasm local across the call on g0, where the
-// garbage collector, which scans only linear memory, can't see it. That is
-// safe because a g is never freed: allgs keeps every g reachable.
+// owner is a *g held in a Wasm local across the call on g0 and across
+// Suspend, where the garbage collector, which scans only linear memory,
+// can't see it. That is safe because a g is never freed: allgs keeps every
+// g reachable.
+//
+// The recovery path uses R7 and R8 as scratch registers, so owner must be
+// neither.
 #define RESUME_AFTER_G0(owner, pc, goid) \
 	Get PAUSE; \
 	If; \
-		I32Const $1; \
-		Return; \
+		CALLNORESUME runtime·wasmBadPause(SB); \
 	End; \
 	Get g; \
 	Get owner; \
@@ -476,8 +491,7 @@ entry:
 #define RESUME_AFTER_MCALL(owner, pc, goid) \
 	Get PAUSE; \
 	If; \
-		I32Const $1; \
-		Return; \
+		CALLNORESUME runtime·wasmBadPause(SB); \
 	End; \
 	Get g; \
 	Get owner; \
@@ -497,17 +511,144 @@ entry:
 // RESUME_AFTER_MCALL, run once this continuation resumes (on owner or
 // another g from the pool).
 #define RESUME_SAME_G(owner, pc, goid) \
-	Get pc; \
-	I64Load g_sched+gobuf_pc(g); \
-	I64Ne; \
 	Get goid; \
 	I64Load g_goid(g); \
 	I64Ne; \
-	I32Or; \
 	If; \
+		I32Const $runtime·wasmUnwindOff(SB); \
+		I32Load $0; \
+		If; \
+			CALLNORESUME runtime·wasmBadUnwindOff(SB); \
+		End; \
+		I32Const $1; \
+		Return; \
+	End; \
+	Get pc; \
+	I64Load g_sched+gobuf_pc(g); \
+	I64Ne; \
+	If; \
+		MOVD SP, R7; \
+		MOVD g_m(g), R8; \
+		MOVD m_g0(R8), R8; \
+		I64Load (g_sched+gobuf_sp)(R8); \
+		I64Const $24; \
+		I64Sub; \
+		I32WrapI64; \
+		Set SP; \
+		MOVD R8, g; \
+		MOVD owner, 0(SP); \
+		MOVD R7, 8(SP); \
+		MOVD g_sched+gobuf_pc(owner), 16(SP); \
+		CALLNORESUME runtime·wasmPrepareUnwind(SB); \
+		MOVD owner, g; \
+		I32Const $runtime·wasmUnwindSP(SB); \
+		I32Load $0; \
+		Set SP; \
+		I32Const $runtime·wasmUnwindAction(SB); \
+		I32Load $0; \
+		I32Const $const_wasmPendingThrowExit; \
+		I32Eq; \
+		If; \
+			I32Const $1; \
+			Set PAUSE; \
+			Suspend $const_wasmYieldTag; \
+		End; \
 		I32Const $1; \
 		Return; \
 	End
+
+// func wasmGoexit0()
+TEXT runtime·wasmGoexit0(SB), NOSPLIT|TOPFRAME, $8-0
+	MOVD $runtime·wasmGoexit0Fn(SB), 0(SP)
+	CALL runtime·mcall(SB)
+	UNDEF
+
+DATA	runtime·wasmGoexit0Fn+0(SB)/8, $runtime·goexit0(SB)
+GLOBL	runtime·wasmGoexit0Fn(SB), RODATA, $8
+
+// func wasmImportPending()
+//
+// The wrapper of every host import calls wasmImportPending when the host
+// returns while an action is pending at some host level (wasmUnwindPending
+// != 0; see cmd/internal/obj/wasm.appendPendingUnwind). It calls
+// wasmPendingAtImport and does what it set wasmUnwindAction to: return 0 for
+// the import to continue normally, or set SP to wasmUnwindSP and either
+// return 1 (wasmPendingUnwind), for the wrapper to return 1 and unwind to the
+// recovering frame (or, for a pending Goexit, the dead frames to
+// wasm_goentry), or abandon this host level (wasmPendingThrowExit): suspend
+// with PAUSE set, for the level's wasm_host_loop to pool this continuation,
+// and return 1 when it is reused, to unwind it.
+//
+// The wrapper calls it with a Wasm call and does not push a return address,
+// so its SP is the wrapper's, and wasmPendingAtImport's caller SP is the
+// wrapper's SP. It never uses RET, which would pop one.
+TEXT runtime·wasmImportPending(SB), NOSPLIT, $0-0
+	CALLNORESUME runtime·wasmPendingAtImport(SB)
+	I32Const $runtime·wasmUnwindAction(SB)
+	I32Load $0
+	I32Eqz
+	If
+		I32Const $0
+		Return
+	End
+	I32Const $runtime·wasmUnwindSP(SB)
+	I32Load $0
+	Set SP
+	I32Const $runtime·wasmUnwindAction(SB)
+	I32Load $0
+	I32Const $const_wasmPendingThrowExit
+	I32Eq
+	If
+		I32Const $1
+		Set PAUSE
+		Suspend $const_wasmYieldTag
+	End
+	I32Const $1
+	Return
+
+// func wasmMcallGoexit()
+//
+// mcall calls wasmMcallGoexit inside a host callback (wasmHostDepth > 1),
+// with fn in CTXT, using a Wasm call that pushes no return address, so its
+// SP is mcall's. If fn is goexit0 (the goroutine is exiting) and the host
+// called in on the goroutine at the innermost host level, for a js
+// callback, wasmHostGoexit prepares to end that level, and
+// wasmMcallGoexit abandons this continuation: it sets SP to wasmUnwindSP
+// and suspends with PAUSE set, so that wasm_host_loop pools the
+// continuation and returns to the host as if the callback had returned.
+// It returns 1 when the continuation is reused, for mcall to return 1 and
+// unwind it, and 0 otherwise. It never uses RET, which would pop a return
+// address.
+TEXT runtime·wasmMcallGoexit(SB), NOSPLIT, $0-0
+	Get CTXT
+	I32WrapI64
+	I32Load $2 // fn's PC_F
+	I64Const $runtime·goexit0(SB)
+	I64Const $16
+	I64ShrU
+	I32WrapI64
+	I32Ne
+	If
+		I32Const $0
+		Return
+	End
+	CALLNORESUME runtime·wasmHostGoexit(SB)
+	I32Const $runtime·wasmUnwindAction(SB)
+	I32Load $0
+	I32Const $const_wasmPendingThrowExit
+	I32Ne
+	If
+		I32Const $0
+		Return
+	End
+	I32Const $runtime·wasmUnwindSP(SB)
+	I32Load $0
+	Set SP
+	I32Const $1
+	Set PAUSE
+	Suspend $const_wasmYieldTag
+	I32Const $1
+	Return
 
 // func mcall(fn func(*g))
 // Switch to m.g0's stack, call fn(g).
@@ -518,6 +659,25 @@ entry:
 // RESUME_AFTER_MCALL.
 TEXT runtime·mcall(SB), NOSPLIT, $0-8
 	MOVD fn+0(FP), CTXT
+
+	// Inside a host callback (wasmHostDepth > 1), a goroutine that exits
+	// may have to end the innermost host level first (see
+	// wasmMcallGoexit). The test is inline and the rest out of line, so
+	// that other calls to mcall pay only for the test.
+	I32Const $runtime·wasmHostDepth(SB)
+	I32Load $0
+	I32Const $1
+	I32GtS
+	If
+		I32Const $0 // entry PC_B
+		Call runtime·wasmMcallGoexit(SB)
+		If
+			I32Const $1
+			Return
+		End
+		MOVD fn+0(FP), CTXT
+	End
+
 	// R2 = m.g0
 	MOVD g_m(g), R1
 	MOVD m_g0(R1), R2
@@ -572,7 +732,7 @@ TEXT runtime·mcall(SB), NOSPLIT, $0-8
 	MOVD g, 8(SP)
 	MOVD R2, g
 
-	// Call fn. It returns 1 once gogo unwinds (or PAUSE is set).
+	// Call fn. It returns 1 once gogo unwinds.
 	I32Const $0 // entry PC_B
 	Get CTXT
 	I32WrapI64
@@ -650,7 +810,7 @@ TEXT runtime·morestack(SB), NOSPLIT, $0-0
 	MOVD $runtime·morestack(SB), 0(SP)
 	MOVD R2, g
 
-	// Call newstack. It returns 1 once gogo unwinds (or PAUSE is set).
+	// Call newstack. It returns 1 once gogo unwinds.
 	I32Const $0 // entry PC_B
 	Call runtime·newstack(SB)
 	I32Eqz
@@ -664,8 +824,17 @@ TEXT runtime·morestack(SB), NOSPLIT, $0-0
 	Return
 
 // wasm_host_loop runs wasm_scheduler_loop for a call from the host, on a new
-// host level d (see wasmHostEnter). Level 0 is the program's start, or a js
-// event after Go returned to the event loop.
+// host level d (see wasmHostLevel), whose kind its caller has stored in
+// wasmHostKind. Level 0 is the program's start, a top-level
+// //go:wasmexport call, or a js event after Go returned to the event loop.
+// It returns when wasm_scheduler_loop returns (the call ended, or a pending
+// recovery abandoned the level: wasmUnwindAction == wasmPendingThrowExit),
+// or when runtime.exit throws $exit at level 0. PAUSE is cleared before
+// returning or rethrowing. When nested (d >= 1) and runtime.exit threw
+// $exit, it restores wasmHostDepth, drops the level's continuation, and
+// rethrows $exit so the outermost loop catches it and stops the program
+// instead of returning into outer Go frames (unless a JS try/catch such as
+// syscall/js.valueCall intercepts the WebAssembly.Exception).
 //
 // At a level d >= 1, the host called back into Go synchronously, while g
 // runs on an outer continuation, so g's slot is null, and the nested loop
@@ -688,7 +857,18 @@ TEXT wasm_host_loop(SB), NOSPLIT, $0
 	Set R0
 	MOVD g, R2
 
-	Call wasm_scheduler_loop(SB)
+	// R3 stays 1 if $exit is caught, 0 on normal return.
+	I32Const $1
+	Set R3
+	Block
+		TryTable $const_wasmExitTag // catch $exit, branching to the end of Block
+			Call wasm_scheduler_loop(SB)
+			I32Const $0
+			Set R3
+		End
+	End
+	I32Const $0
+	Set PAUSE
 
 	// wasmHostDepth = d.
 	I32Const $runtime·wasmHostDepth(SB)
@@ -698,8 +878,23 @@ TEXT wasm_host_loop(SB), NOSPLIT, $0
 	Get R1
 	I32Eqz
 	If
-		// Level 0: g's continuation stays parked in its slot.
+		// Level 0: on normal return, g's continuation stays parked in
+		// its slot; if $exit was caught, stop here.
+		I32Const $runtime·wasmUnwindAction(SB)
+		I32Const $0
+		I32Store $0
 		Return
+	End
+
+	Get R3
+	If
+		// runtime.exit threw $exit, maybe on another goroutine, so R0's
+		// continuation may be parked mid-call: drop it instead of
+		// pooling, and rethrow.
+		Get R0
+		RefNull
+		TableSet $const_wasmContTable
+		Throw $const_wasmExitTag
 	End
 
 	// The loop returns when the call ends, on the goroutine that the host
@@ -709,11 +904,12 @@ TEXT wasm_host_loop(SB), NOSPLIT, $0
 	// new goroutine may take the same slot back from the pool. A new
 	// goroutine that reuses R2 after the callback's goroutine exits cannot
 	// end the level: a js callback ends only when the original goroutine
-	// returns from handleEvent, and while its event is pending,
-	// beforeIdle starts no goroutine that pauses. For an export call, the
-	// goroutine cannot exit while the call is active (see
-	// wasmContPerG.exports), so no new goroutine can reuse its g to end the
-	// level.
+	// returns from wasmHandleEvent or abandons the level (recovery or
+	// wasmMcallGoexit, which need wasmHostLevel.gp, cleared on exit by
+	// wasmHostGoexit), and while its event is pending, beforeIdle starts
+	// no goroutine that pauses. For an export call, the goroutine cannot
+	// exit while the call is active (see wasmContPerG.exports), so no new
+	// goroutine can reuse its g to end the level.
 	Get R2
 	Get g
 	I64Ne
@@ -734,6 +930,11 @@ TEXT wasm_host_loop(SB), NOSPLIT, $0
 	RefNull
 	TableSet $const_wasmContTable
 	POOL_INC
+
+	// A pending recovery that abandoned this level is done with it.
+	I32Const $runtime·wasmUnwindAction(SB)
+	I32Const $0
+	I32Store $0
 	Return
 
 // wasm_export_call runs the Go function at pc (R0) for the wrapper of a
@@ -744,16 +945,18 @@ TEXT wasm_host_loop(SB), NOSPLIT, $0
 // The Go function may switch goroutines (suspending the Wasm stack), so it
 // cannot run on the host's stack. It runs in a continuation via g's slot
 // under wasm_host_loop, as wasm_export_resume runs
-// runtime.handleEvent: if the host called in while g is running, g's slot
-// is null, and a pooled or new continuation runs it (see wasm_resume).
+// runtime.wasmHandleEvent: if the host called in while g is running, g's
+// slot is null, and a pooled or new continuation runs it (see wasm_resume).
 // wasm_goentry ends the loop when the function returns to the
 // wrapper: it checks that the wrapper's PC_F, g and the wrapper's SP (as an
 // offset below g.stack.hi) match wasmExportStop, wasmExportG and
 // wasmExportSP, sets wasmExportStop to -1, and suspends with PAUSE set.
 // Nested export calls save and restore all three, and must return in LIFO
-// order. An export call that ends without returning to the wrapper (the
-// program exits, or, on js, the scheduler pauses because every goroutine is
-// blocked) traps: it has no result to return.
+// order. An export call that ends without returning to the wrapper (a
+// top-level exit, or on js the scheduler pausing because every goroutine is
+// blocked) traps: it has no result to return. A nested exit rethrows $exit
+// past wasm_export_call to the outermost host loop. A pending recovery that
+// abandons the export's level returns to the host instead.
 //
 // Overwriting g.sched.pc is safe: g is running (the host called in during
 // one of its calls to the host) or parked by a PAUSE suspend in
@@ -806,11 +1009,16 @@ TEXT wasm_export_call(SB), NOSPLIT, $0
 	I32Store $(g_wasmCont+wasmContPerG_exports)
 
 	MOVD R0, g_sched+gobuf_pc(g)
+	I32Const $runtime·wasmHostKind(SB)
+	I32Const $const_wasmHostExport
+	I32Store $0
 	Call wasm_host_loop(SB)
 
-	// wasm_goentry sets wasmExportStop to -1 when the function returns.
-	// Otherwise the call ended without a result. The program may have
-	// exited, so trap rather than call throw.
+	// wasm_goentry sets wasmExportStop to -1 when the function returns,
+	// and so does wasmAbandonLevel when a pending recovery abandons this
+	// level (see wasmHostLevel): then return to the host as if the
+	// function had returned. Otherwise the call ended without a result.
+	// The program may have exited, so trap rather than call throw.
 	I32Const $runtime·wasmExportStop(SB)
 	I32Load $0
 	I32Const $-1
