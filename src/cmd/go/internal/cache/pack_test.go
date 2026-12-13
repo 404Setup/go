@@ -560,4 +560,88 @@ func TestBidsCorruptRecovery(t *testing.T) {
 	}
 }
 
+func TestPackCrossInstanceLockOrder(t *testing.T) {
+	skipIfLockUnsupported(t)
+
+	dir := t.TempDir()
+	const instances = 6
+	const iters = 40
+
+	caches := make([]*DiskCache, instances)
+	for i := range caches {
+		c, err := Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		caches[i] = c
+		defer c.Close()
+	}
+
+	// Seed an initial entry in shard 0 and advance half of the instances' clocks
+	// past mtimeInterval so GetBytes/GetFileOrPack triggers touchPackTime.
+	seedID := ActionID(dummyID(0))
+	seedPayload := bytes.Repeat([]byte("seed-pack-entry-"), 32)
+	if err := PutBytes(caches[0], seedID, seedPayload); err != nil {
+		t.Fatal(err)
+	}
+	for i := range caches {
+		if i%2 == 1 {
+			now := time.Now().Add(2 * time.Hour)
+			caches[i].now = func() time.Time { return now }
+		}
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, instances*iters)
+	for w := range instances {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			c := caches[worker]
+			for i := range iters {
+				var id ActionID
+				id[0] = 0 // force all operations onto shard 0 pack/pidx
+				binary.LittleEndian.PutUint32(id[4:], uint32(worker*1000+i))
+				val := bytes.Repeat([]byte{byte('a' + (worker+i)%26)}, 128+(i*17)%512)
+				if i%3 == 0 {
+					if _, _, err := PutBytesAsync(c, id, val, false, ""); err != nil {
+						errs <- fmt.Errorf("PutBytesAsync: %w", err)
+						return
+					}
+					if err := c.Flush(); err != nil {
+						errs <- fmt.Errorf("Flush: %w", err)
+						return
+					}
+				} else {
+					if err := PutBytes(c, id, val); err != nil {
+						errs <- fmt.Errorf("PutBytes: %w", err)
+						return
+					}
+				}
+				if _, _, err := GetBytes(c, seedID); err != nil {
+					errs <- fmt.Errorf("GetBytes(seedID): %w", err)
+					return
+				}
+				if i%4 == 0 {
+					if e, err := c.Get(id); err == nil {
+						if _, err := os.ReadFile(c.OutputFile(e.OutputID)); err != nil {
+							errs <- fmt.Errorf("OutputFile: %w", err)
+							return
+						}
+					}
+				}
+				if i%10 == 0 && worker == 0 {
+					_ = c.Trim()
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+}
+
+
 

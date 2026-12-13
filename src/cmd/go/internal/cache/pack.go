@@ -1353,7 +1353,13 @@ func (c *DiskCache) touchPackTime(out OutputID, keepYoung bool) {
 	defer c.packMu[shard].Unlock()
 	c.invalidatePidxMemLocked(int(shard))
 
-	pif, err := lockedfile.Edit(c.pidxPath(shard))
+	pf, perr := lockedfile.OpenFile(c.packPath(shard), os.O_RDWR, 0)
+	if perr != nil {
+		return
+	}
+	defer pf.Close()
+
+	pif, err := lockedfile.OpenFile(c.pidxPath(shard), os.O_RDWR, 0)
 	if err != nil {
 		return
 	}
@@ -1392,16 +1398,13 @@ func (c *DiskCache) touchPackTime(out OutputID, keepYoung bool) {
 	_ = writeAllAt(pif, gBuf[:], 8)
 
 	// Keep pack entry header mtime synchronized for compaction/recovery.
-	if pf, perr := lockedfile.Edit(c.packPath(shard)); perr == nil {
-		var eh [packHeaderSize]byte
-		if _, herr := io.ReadFull(io.NewSectionReader(pf, int64(packOff), packHeaderSize), eh[:]); herr == nil {
-			hdrOut, hStored, _, hCodec, hRaw, hCRC, hOK := decodePackEntryHeader(eh[:])
-			if hOK && hdrOut == out {
-				encodePackEntryHeader(eh[:], hdrOut, hStored, newUsed.UnixNano(), hCodec, hRaw, hCRC)
-				_ = writeAllAt(pf, eh[:], int64(packOff))
-			}
+	var eh [packHeaderSize]byte
+	if _, herr := io.ReadFull(io.NewSectionReader(pf, int64(packOff), packHeaderSize), eh[:]); herr == nil {
+		hdrOut, hStored, _, hCodec, hRaw, hCRC, hOK := decodePackEntryHeader(eh[:])
+		if hOK && hdrOut == out {
+			encodePackEntryHeader(eh[:], hdrOut, hStored, newUsed.UnixNano(), hCodec, hRaw, hCRC)
+			_ = writeAllAt(pf, eh[:], int64(packOff))
 		}
-		pf.Close()
 	}
 }
 
@@ -1412,7 +1415,18 @@ func (c *DiskCache) materializePacked(out OutputID, targetPath string) bool {
 	defer c.packMu[shard].Unlock()
 	c.invalidatePidxMemLocked(int(shard))
 
-	pif, err := lockedfile.Edit(c.pidxPath(shard))
+	pf, err := lockedfile.Open(c.packPath(shard))
+	if err != nil {
+		return false
+	}
+	pfClosed := false
+	defer func() {
+		if !pfClosed {
+			pf.Close()
+		}
+	}()
+
+	pif, err := lockedfile.OpenFile(c.pidxPath(shard), os.O_RDWR, 0)
 	if err != nil {
 		return false
 	}
@@ -1431,13 +1445,10 @@ func (c *DiskCache) materializePacked(out OutputID, targetPath string) bool {
 		return false
 	}
 
-	pf, err := lockedfile.Open(c.packPath(shard))
-	if err != nil {
-		return false
-	}
 	buf := make([]byte, packHeaderSize+int(storedSize))
 	_, rerr := io.ReadFull(io.NewSectionReader(pf, int64(packOff), int64(len(buf))), buf)
 	pf.Close()
+	pfClosed = true
 	if rerr != nil {
 		return false
 	}
