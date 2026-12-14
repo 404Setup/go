@@ -579,10 +579,10 @@ doneProbe:
 			return false, err
 		}
 		newCap := cap
-		if uint64(count+1)*4 > uint64(newCap)*3 {
+		for uint64(count+1)*4 > uint64(newCap)*3 && newCap < idxMaxCap {
 			newCap *= 2
 		}
-		if newCap > idxMaxCap {
+		if uint64(count+1)*4 > uint64(newCap)*3 {
 			return true, nil
 		}
 		newBuf := make([]byte, idxHeaderSize+int(newCap)*idxRecSize)
@@ -1051,7 +1051,7 @@ doneProbe:
 		for uint64(len(liveSlots)+1)*4 > uint64(newCap)*3 && newCap < pidxMaxCap {
 			newCap *= 2
 		}
-		if newCap > pidxMaxCap {
+		if uint64(len(liveSlots)+1)*4 > uint64(newCap)*3 {
 			return true, nil
 		}
 		newBuf := make([]byte, pidxHeaderSize+int(newCap)*pidxSlotSize)

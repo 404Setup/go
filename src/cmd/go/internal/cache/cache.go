@@ -463,7 +463,11 @@ func (c *DiskCache) OutputFile(out OutputID) string {
 	file := c.fileName(out, "d")
 	_, err := os.Stat(file)
 	if err != nil && os.IsNotExist(err) {
-		if c.materializePacked(out, file) {
+		if c.isOutputPending(out) {
+			_ = c.Flush()
+			_, err = os.Stat(file)
+		}
+		if err != nil && os.IsNotExist(err) && c.materializePacked(out, file) {
 			return file
 		}
 		_, err = os.Stat(file)

@@ -742,3 +742,33 @@ func TestPutBytesAsyncThresholdFlush(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestOutputFileFlushesPendingAsync(t *testing.T) {
+	skipIfLockUnsupported(t)
+
+	dir := t.TempDir()
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	id := ActionID{1, 2, 3, 4}
+	payload := bytes.Repeat([]byte("pending-output-file-check-"), 128)
+	out, size, err := PutBytesAsync(c, id, payload, false, "")
+	if err != nil {
+		t.Fatalf("PutBytesAsync: %v", err)
+	}
+	if size != int64(len(payload)) {
+		t.Fatalf("size = %d, want %d", size, len(payload))
+	}
+
+	path := c.OutputFile(out)
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile(%q) after OutputFile: %v", path, err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("OutputFile payload mismatch: len=%d, want %d", len(got), len(payload))
+	}
+}

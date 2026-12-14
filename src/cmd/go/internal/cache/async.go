@@ -719,6 +719,26 @@ func (c *DiskCache) putPackedBatch(shard int, items []asyncPackedItem) (unsuppor
 		c.noteUsed(it.out, 'd')
 	}
 
+	var liveSlots [][]byte
+	var newCap uint32
+	if len(newSlots) > 0 {
+		for i := uint32(0); i < piCap; i++ {
+			off := pidxHeaderSize + int(i)*pidxSlotSize
+			sl := pidxData[off : off+pidxSlotSize]
+			if _, _, _, _, _, fl, ok := decodePidxSlot(sl); ok && fl&pidxFlagOcc != 0 {
+				liveSlots = append(liveSlots, sl)
+			}
+		}
+		totalLive := len(liveSlots) + len(newSlots)
+		newCap = piCap
+		for uint64(totalLive)*4 > uint64(newCap)*3 && newCap < pidxMaxCap {
+			newCap *= 2
+		}
+		if uint64(totalLive)*4 > uint64(newCap)*3 {
+			return true, nil
+		}
+	}
+
 	if appendBuf.Len() > 0 {
 		if err := writeAllAt(pf, appendBuf.Bytes(), int64(packEnd)); err != nil {
 			return false, err
@@ -734,31 +754,17 @@ func (c *DiskCache) putPackedBatch(shard int, items []asyncPackedItem) (unsuppor
 	}
 
 	if len(newSlots) > 0 {
-		var liveSlots [][]byte
-		for i := uint32(0); i < piCap; i++ {
-			off := pidxHeaderSize + int(i)*pidxSlotSize
-			sl := pidxData[off : off+pidxSlotSize]
-			if _, _, _, _, _, fl, ok := decodePidxSlot(sl); ok && fl&pidxFlagOcc != 0 {
-				liveSlots = append(liveSlots, sl)
-			}
-		}
 		totalLive := len(liveSlots) + len(newSlots)
-		newCap := piCap
-		for uint64(totalLive)*4 > uint64(newCap)*3 && newCap < pidxMaxCap {
-			newCap *= 2
+		newBuf := make([]byte, pidxHeaderSize+int(newCap)*pidxSlotSize)
+		for _, sl := range liveSlots {
+			pidxInsertInMem(newBuf, newCap, sl)
 		}
-		if newCap <= pidxMaxCap {
-			newBuf := make([]byte, pidxHeaderSize+int(newCap)*pidxSlotSize)
-			for _, sl := range liveSlots {
-				pidxInsertInMem(newBuf, newCap, sl)
-			}
-			for i := range newSlots {
-				pidxInsertInMem(newBuf, newCap, newSlots[i][:])
-			}
-			encodePidxHeader(newBuf[:pidxHeaderSize], piGen+1, uint32(totalLive), newCap, packEnd)
-			if err := writeAllAt(pif, newBuf, 0); err != nil {
-				return false, err
-			}
+		for i := range newSlots {
+			pidxInsertInMem(newBuf, newCap, newSlots[i][:])
+		}
+		encodePidxHeader(newBuf[:pidxHeaderSize], piGen+1, uint32(totalLive), newCap, packEnd)
+		if err := writeAllAt(pif, newBuf, 0); err != nil {
+			return false, err
 		}
 	} else if appendBuf.Len() > 0 || updatedExisting {
 		encodePidxHeader(pidxData[:pidxHeaderSize], piGen+1, piCount, piCap, packEnd)
@@ -892,18 +898,19 @@ func (c *DiskCache) putIdxBatch(shard int, items []asyncIdxItem) (unsupported bo
 		for uint64(total)*4 > uint64(newCap)*3 && newCap < idxMaxCap {
 			newCap *= 2
 		}
-		if newCap <= idxMaxCap {
-			newBuf := make([]byte, idxHeaderSize+int(newCap)*idxRecSize)
-			for _, rec := range live {
-				idxInsertInMem(newBuf, newCap, rec)
-			}
-			for i := range newRecs {
-				idxInsertInMem(newBuf, newCap, newRecs[i][:])
-			}
-			encodeIdxHeader(newBuf[:idxHeaderSize], gen+1, uint32(total), newCap)
-			if err := writeAllAt(f, newBuf, 0); err != nil {
-				return false, err
-			}
+		if uint64(total)*4 > uint64(newCap)*3 {
+			return true, nil
+		}
+		newBuf := make([]byte, idxHeaderSize+int(newCap)*idxRecSize)
+		for _, rec := range live {
+			idxInsertInMem(newBuf, newCap, rec)
+		}
+		for i := range newRecs {
+			idxInsertInMem(newBuf, newCap, newRecs[i][:])
+		}
+		encodeIdxHeader(newBuf[:idxHeaderSize], gen+1, uint32(total), newCap)
+		if err := writeAllAt(f, newBuf, 0); err != nil {
+			return false, err
 		}
 	} else {
 		encodeIdxHeader(data[:idxHeaderSize], gen+1, count, cap)
