@@ -41,9 +41,11 @@ import (
 	"strings"
 )
 
-var (
-	plan9privates *obj.LSym
-)
+func plan9PrivatesSym(ctxt *obj.Link) *obj.LSym {
+	return ctxt.LookupInit("_privates", func(s *obj.LSym) {
+		s.Set(obj.AttrLinkname, true)
+	})
+}
 
 // Instruction layout.
 
@@ -2247,13 +2249,6 @@ func span6(ctxt *obj.Link, s *obj.LSym, newprog obj.ProgAlloc) {
 }
 
 func instinit(ctxt *obj.Link) {
-	if ycover[0] != 0 {
-		// Already initialized; stop now.
-		// This happens in the cmd/asm tests,
-		// each of which re-initializes the arch.
-		return
-	}
-
 	switch ctxt.Headtype {
 	case objabi.Hplan9:
 		// _privates is a special symbol on Plan 9 that
@@ -2264,8 +2259,14 @@ func instinit(ctxt *obj.Link) {
 		// allowed to access from anywhere. (Would be nice to
 		// mark it external, but we don't have a mechanism for
 		// that.)
-		plan9privates = ctxt.Lookup("_privates")
-		plan9privates.Set(obj.AttrLinkname, true)
+		plan9PrivatesSym(ctxt)
+	}
+
+	if ycover[0] != 0 {
+		// Already initialized; stop now.
+		// This happens in the cmd/asm tests,
+		// each of which re-initializes the arch.
+		return
 	}
 
 	for i := range avxOptab {
@@ -5125,7 +5126,7 @@ func (ab *AsmBuf) doasm(ctxt *obj.Link, cursym *obj.LSym, p *obj.Prog) {
 							pp.From = obj.Addr{}
 							pp.From.Type = obj.TYPE_MEM
 							pp.From.Name = obj.NAME_EXTERN
-							pp.From.Sym = plan9privates
+							pp.From.Sym = plan9PrivatesSym(ctxt)
 							pp.From.Offset = 0
 							pp.From.Index = REG_NONE
 							ab.Put1(0x8B)
@@ -5166,7 +5167,7 @@ func (ab *AsmBuf) doasm(ctxt *obj.Link, cursym *obj.LSym, p *obj.Prog) {
 						pp.From = obj.Addr{}
 						pp.From.Type = obj.TYPE_MEM
 						pp.From.Name = obj.NAME_EXTERN
-						pp.From.Sym = plan9privates
+						pp.From.Sym = plan9PrivatesSym(ctxt)
 						pp.From.Offset = 0
 						pp.From.Index = REG_NONE
 						ab.rexflag |= Pw

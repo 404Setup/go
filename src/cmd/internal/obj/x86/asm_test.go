@@ -7,6 +7,7 @@ package x86
 import (
 	"cmd/internal/obj"
 	"cmd/internal/objabi"
+	"cmd/internal/src"
 	"internal/testenv"
 	"os"
 	"path/filepath"
@@ -348,3 +349,89 @@ func TestPCALIGN(t *testing.T) {
 		}
 	}
 }
+
+func TestPlan9PrivatesMultipleContexts(t *testing.T) {
+	for _, arch := range []*obj.LinkArch{&Linkamd64, &Link386} {
+		t.Run(arch.Name, func(t *testing.T) {
+			assembleTLS := func(pkg string, padSyms int) (*obj.Link, *obj.LSym) {
+				ctxt := obj.Linknew(arch)
+				ctxt.Headtype = objabi.Hplan9
+				ctxt.Pkgpath = pkg
+				ctxt.DiagFunc = func(format string, args ...any) {
+					t.Helper()
+					t.Fatalf("diag: "+format, args...)
+				}
+				arch.Init(ctxt)
+
+				for i := range padSyms {
+					s := ctxt.Lookup(pkg + ".pad" + string(rune('a'+i)))
+					s.Pkg = "_"
+					s.Type = objabi.SDATA
+					s.Size = 8
+					s.P = make([]byte, 8)
+					s.Set(obj.AttrOnList, true)
+					ctxt.Data = append(ctxt.Data, s)
+				}
+
+				pos := ctxt.PosTable.XPos(src.MakePos(src.NewFileBase("test.go", "test.go"), 1, 1))
+				fn := ctxt.Lookup(pkg + ".getg")
+				p := ctxt.NewProg()
+				p.As = obj.ATEXT
+				p.Pos = pos
+				p.From = obj.Addr{Type: obj.TYPE_MEM, Name: obj.NAME_EXTERN, Sym: fn}
+				p.To = obj.Addr{Type: obj.TYPE_TEXTSIZE, Offset: 0, Val: int32(0)}
+				ctxt.InitTextSym(fn, 0, p.Pos)
+				fn.Func().Text = p
+
+				mov := obj.Appendp(p, ctxt.NewProg)
+				mov.Pos = pos
+				if arch == &Linkamd64 {
+					mov.As = AMOVQ
+				} else {
+					mov.As = AMOVL
+				}
+				mov.From = obj.Addr{Type: obj.TYPE_MEM, Reg: REG_TLS}
+				mov.To = obj.Addr{Type: obj.TYPE_REG, Reg: REG_AX}
+
+				ret := obj.Appendp(mov, ctxt.NewProg)
+				ret.Pos = pos
+				ret.As = obj.ARET
+
+				plist := &obj.Plist{Firstpc: p}
+				obj.Flushplist(ctxt, plist, nil)
+				ctxt.NumberSyms()
+				return ctxt, fn
+			}
+
+			// First context has extra non-pkg symbols so _privates gets a higher SymIdx
+			// than the second context's total nonpkg symbols.
+			ctxt1, fn1 := assembleTLS("pkg1", 10)
+			ctxt2, fn2 := assembleTLS("pkg2", 0)
+
+			priv1 := plan9PrivatesSym(ctxt1)
+			priv2 := plan9PrivatesSym(ctxt2)
+			if priv1 == priv2 {
+				t.Fatalf("plan9PrivatesSym returned the same *obj.LSym across distinct obj.Link contexts")
+			}
+			if !priv1.IsLinkname() || !priv2.IsLinkname() {
+				t.Fatalf("expected _privates to have AttrLinkname set in both contexts")
+			}
+			if priv1.SymIdx != 10 || priv2.SymIdx != 0 {
+				t.Fatalf("unexpected _privates SymIdx: got (%d, %d), want (10, 0)", priv1.SymIdx, priv2.SymIdx)
+			}
+
+			checkReloc := func(fn *obj.LSym, wantSym *obj.LSym) {
+				t.Helper()
+				for _, r := range fn.R {
+					if r.Sym == wantSym {
+						return
+					}
+				}
+				t.Fatalf("%s missing relocation against context's _privates symbol", fn.Name)
+			}
+			checkReloc(fn1, priv1)
+			checkReloc(fn2, priv2)
+		})
+	}
+}
+
