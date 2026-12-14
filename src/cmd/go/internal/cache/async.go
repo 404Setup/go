@@ -279,14 +279,18 @@ func (c *DiskCache) startAsyncWorkers() {
 						mark: mark,
 					}
 
+					delta := int64(len(stored)) - int64(len(job.data))
+					c.asyncPendingBytes.Add(delta)
+
 					c.asyncMu.Lock()
 					c.encodedPack[outShard] = append(c.encodedPack[outShard], pItem)
 					c.encodedIdx[idShard] = append(c.encodedIdx[idShard], iItem)
+					c.asyncInflight--
+					if c.asyncInflight == 0 && c.asyncDrainedCh != nil {
+						close(c.asyncDrainedCh)
+						c.asyncDrainedCh = nil
+					}
 					c.asyncMu.Unlock()
-
-					delta := int64(len(stored)) - int64(len(job.data))
-					c.asyncPendingBytes.Add(delta)
-					c.asyncWG.Done()
 				}
 			}()
 		}
@@ -342,8 +346,12 @@ func (c *DiskCache) putBytesAsync(id ActionID, data []byte, optional bool, build
 		}
 	}
 
-	c.startAsyncWorkers()
 	c.asyncMu.Lock()
+	if c.asyncClosed {
+		c.asyncMu.Unlock()
+		return c.put(id, "", bytes.NewReader(data), true, optional)
+	}
+	c.startAsyncWorkers()
 	if c.pendingActions == nil {
 		c.pendingActions = make(map[ActionID]int)
 		c.pendingOutputs = make(map[OutputID]int)
@@ -351,10 +359,10 @@ func (c *DiskCache) putBytesAsync(id ActionID, data []byte, optional bool, build
 	c.pendingActions[id]++
 	c.pendingOutputs[out]++
 	c.asyncHasPending.Store(true)
+	c.asyncInflight++
+	c.asyncPendingBytes.Add(int64(len(data)))
 	c.asyncMu.Unlock()
 
-	c.asyncPendingBytes.Add(int64(len(data)))
-	c.asyncWG.Add(1)
 	c.asyncCh <- asyncJob{id: id, out: out, data: data}
 	return out, int64(len(data)), nil
 }
@@ -386,9 +394,18 @@ func (c *DiskCache) Flush() error {
 
 	var firstErr error
 	for {
-		c.asyncWG.Wait()
-
 		c.asyncMu.Lock()
+		for c.asyncInflight > 0 {
+			ch := c.asyncDrainedCh
+			if ch == nil {
+				ch = make(chan struct{})
+				c.asyncDrainedCh = ch
+			}
+			c.asyncMu.Unlock()
+			<-ch
+			c.asyncMu.Lock()
+		}
+
 		var packSnap [numShards][]asyncPackedItem
 		var idxSnap [numShards][]asyncIdxItem
 		hasWork := false
@@ -488,6 +505,10 @@ func (c *DiskCache) Flush() error {
 }
 
 func (c *DiskCache) closeAsync() error {
+	c.asyncMu.Lock()
+	c.asyncClosed = true
+	c.asyncMu.Unlock()
+
 	err := c.Flush()
 	c.asyncCloseOnce.Do(func() {
 		if c.asyncCh != nil {

@@ -122,7 +122,9 @@ type DiskCache struct {
 	encodedPack       [numShards][]asyncPackedItem
 	encodedIdx        [numShards][]asyncIdxItem
 	asyncPendingBytes atomic.Int64
-	asyncWG           sync.WaitGroup
+	asyncInflight     int
+	asyncDrainedCh    chan struct{}
+	asyncClosed       bool
 	asyncWorkerOnce   sync.Once
 	asyncCloseOnce    sync.Once
 	asyncWorkerWG     sync.WaitGroup

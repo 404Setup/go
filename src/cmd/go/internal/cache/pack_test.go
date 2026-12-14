@@ -643,5 +643,102 @@ func TestPackCrossInstanceLockOrder(t *testing.T) {
 	}
 }
 
+func TestPutBytesAsyncConcurrentFlush(t *testing.T) {
+	skipIfLockUnsupported(t)
 
+	dir := t.TempDir()
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
 
+	const workers = 8
+	const iters = 30
+	payload := bytes.Repeat([]byte("concurrent-async-flush-payload-"), 16)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, workers*iters)
+	for w := range workers {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := range iters {
+				var id ActionID
+				id[0] = byte((worker*iters + i) % 8)
+				id[1] = byte(worker)
+				id[2] = byte(i)
+				data := append(bytes.Clone(payload), byte(worker), byte(i))
+				if _, _, err := PutBytesAsync(c, id, data, true, fmt.Sprintf("bid-%d-%d", worker, i)); err != nil {
+					errs <- fmt.Errorf("PutBytesAsync: %w", err)
+					return
+				}
+				if i%2 == 0 {
+					if err := c.Flush(); err != nil {
+						errs <- fmt.Errorf("Flush: %w", err)
+						return
+					}
+				}
+				if i%5 == 0 {
+					if got, _, err := GetBytes(c, id); err != nil || !bytes.Equal(got, data) {
+						errs <- fmt.Errorf("GetBytes(%d,%d): err=%v len=%d/%d", worker, i, err, len(got), len(data))
+						return
+					}
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+}
+
+func TestPutBytesAsyncThresholdFlush(t *testing.T) {
+	skipIfLockUnsupported(t)
+
+	dir := t.TempDir()
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	// Exceed asyncMaxPendingBytes (48 MiB) across concurrent writers to force
+	// threshold-triggered Flush calls inside putBytesAsync.
+	const workers = 6
+	const perWorker = 10
+	chunk := bytes.Repeat([]byte("threshold-flush-block-0123456789"), 32<<10) // 1 MiB
+
+	var wg sync.WaitGroup
+	errs := make(chan error, workers*perWorker)
+	for w := range workers {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := range perWorker {
+				var id ActionID
+				id[0] = byte((worker*perWorker + i) % 8)
+				id[1] = byte(worker)
+				id[2] = byte(i)
+				data := make([]byte, len(chunk))
+				copy(data, chunk)
+				data[0] = byte(worker)
+				data[1] = byte(i)
+				if _, _, err := PutBytesAsync(c, id, data, true, ""); err != nil {
+					errs <- fmt.Errorf("PutBytesAsync: %w", err)
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if err := c.Flush(); err != nil {
+		t.Fatal(err)
+	}
+}
