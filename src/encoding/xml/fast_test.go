@@ -6,6 +6,7 @@ package xml_test
 
 import (
 	"bytes"
+	"encoding"
 	. "encoding/xml"
 	"errors"
 	"fmt"
@@ -1812,5 +1813,48 @@ func TestFastRegressionFixes(t *testing.T) {
 			t.Fatalf("got %+v, want Any1='' Any2='hello'", s)
 		}
 	})
-}
 
+	t.Run("NilInterfaceAndNamedBytesParity", func(t *testing.T) {
+		type myBytes []byte
+
+		// Nil interface elements in slices & scalar attributes / chardata / cdata / innerxml must not panic.
+		type SliceAttr struct {
+			XMLName Name                     `xml:"s"`
+			A       []MarshalerAttr          `xml:"a,attr"`
+			T       []encoding.TextMarshaler `xml:"t,attr"`
+		}
+		if b, err := Marshal(SliceAttr{A: []MarshalerAttr{nil}, T: []encoding.TextMarshaler{nil}}); err != nil || string(b) != `<s></s>` {
+			t.Fatalf("SliceAttr: got (%q, %v), want (%q, nil)", string(b), err, `<s></s>`)
+		}
+
+		type ScalarNilIface struct {
+			XMLName Name                   `xml:"s"`
+			A       MarshalerAttr          `xml:"a,attr"`
+			T       encoding.TextMarshaler `xml:"t,attr"`
+			C       encoding.TextMarshaler `xml:",chardata"`
+			D       encoding.TextMarshaler `xml:",cdata"`
+			I       any                    `xml:",innerxml"`
+		}
+		if b, err := Marshal(ScalarNilIface{}); err != nil || string(b) != `<s></s>` {
+			t.Fatalf("ScalarNilIface: got (%q, %v), want (%q, nil)", string(b), err, `<s></s>`)
+		}
+		var nilAny any
+		type PtrToNilAny struct {
+			XMLName Name `xml:"s"`
+			I       *any `xml:",innerxml"`
+		}
+		if b, err := Marshal(PtrToNilAny{I: &nilAny}); err != nil || string(b) != `<s></s>` {
+			t.Fatalf("PtrToNilAny: got (%q, %v), want (%q, nil)", string(b), err, `<s></s>`)
+		}
+
+		// Named []byte types in ,chardata and ,cdata must match standard Encoder semantics cleanly.
+		type NamedBytesCDATA struct {
+			XMLName Name    `xml:"s"`
+			C       myBytes `xml:",cdata"`
+			D       myBytes `xml:",chardata"`
+		}
+		if b, err := Marshal(NamedBytesCDATA{C: myBytes("]]><bad>"), D: myBytes("<tag>")}); err != nil || string(b) != `<s></s>` {
+			t.Fatalf("NamedBytesCDATA: got (%q, %v), want (%q, nil)", string(b), err, `<s></s>`)
+		}
+	})
+}

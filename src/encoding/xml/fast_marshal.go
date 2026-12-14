@@ -1165,7 +1165,10 @@ func (p *printer) writeStructStartFast(plan *xmlMarshalPlan, ptr unsafe.Pointer,
 
 func (p *printer) fastWriteAttr(fa *xmlFastAttr, fptr unsafe.Pointer, canAddr bool) error {
 	if fa.isMarshalerAttr {
-		v := reflect.NewAt(fa.rt, fptr).Elem().Interface().(MarshalerAttr)
+		v, ok := reflect.NewAt(fa.rt, fptr).Elem().Interface().(MarshalerAttr)
+		if !ok {
+			return nil
+		}
 		attr, err := v.MarshalXMLAttr(fa.name)
 		if err != nil {
 			return err
@@ -1208,7 +1211,10 @@ func (p *printer) fastWriteAttr(fa *xmlFastAttr, fptr unsafe.Pointer, canAddr bo
 		return nil
 	}
 	if fa.isTextMarshaler && !(fa.isPtr && fa.elemIsTime) {
-		v := reflect.NewAt(fa.rt, fptr).Elem().Interface().(encoding.TextMarshaler)
+		v, ok := reflect.NewAt(fa.rt, fptr).Elem().Interface().(encoding.TextMarshaler)
+		if !ok {
+			return nil
+		}
 		tb, err := v.MarshalText()
 		if err != nil {
 			return err
@@ -1309,7 +1315,10 @@ func (p *printer) fastWriteAttr(fa *xmlFastAttr, fptr unsafe.Pointer, canAddr bo
 
 func (p *printer) fastWriteSliceAttrElem(fa *xmlFastAttr, ep unsafe.Pointer) error {
 	if fa.elemMarshAttr {
-		v := reflect.NewAt(fa.elemRT, ep).Elem().Interface().(MarshalerAttr)
+		v, ok := reflect.NewAt(fa.elemRT, ep).Elem().Interface().(MarshalerAttr)
+		if !ok {
+			return nil
+		}
 		attr, err := v.MarshalXMLAttr(fa.name)
 		if err != nil {
 			return err
@@ -1352,7 +1361,10 @@ func (p *printer) fastWriteSliceAttrElem(fa *xmlFastAttr, ep unsafe.Pointer) err
 		return nil
 	}
 	if fa.elemTextMarsh {
-		v := reflect.NewAt(fa.elemRT, ep).Elem().Interface().(encoding.TextMarshaler)
+		v, ok := reflect.NewAt(fa.elemRT, ep).Elem().Interface().(encoding.TextMarshaler)
+		if !ok {
+			return nil
+		}
 		tb, err := v.MarshalText()
 		if err != nil {
 			return err
@@ -1505,7 +1517,10 @@ func (p *printer) fastMarshalStructBody(plan *xmlMarshalPlan, ptr unsafe.Pointer
 				continue
 			}
 			if fe.isTextMarshaler {
-				v := reflect.NewAt(fe.rt, fptr).Elem().Interface().(encoding.TextMarshaler)
+				v, ok := reflect.NewAt(fe.rt, fptr).Elem().Interface().(encoding.TextMarshaler)
+				if !ok {
+					continue
+				}
 				tb, err := v.MarshalText()
 				if err != nil {
 					return err
@@ -1548,7 +1563,7 @@ func (p *printer) fastMarshalStructBody(plan *xmlMarshalPlan, ptr unsafe.Pointer
 				}
 				continue
 			}
-			if fe.kind != xkPtr && fe.kind != xkInterface && fe.isScalarLeaf {
+			if fe.kind != xkPtr && fe.kind != xkInterface && fe.kind != xkBytes && fe.isScalarLeaf {
 				var scratch [64]byte
 				sb, err := appendSimpleXML(scratch[:0], fe.kind, fptr, fe.rt)
 				if err == nil {
@@ -1696,13 +1711,15 @@ func (p *printer) fastMarshalStructBody(plan *xmlMarshalPlan, ptr unsafe.Pointer
 				continue
 			}
 			rv := indirect(reflect.NewAt(fe.rt, fptr).Elem())
-			switch raw := rv.Interface().(type) {
-			case []byte:
-				p.out = append(p.out, raw...)
-				continue
-			case string:
-				p.out = append(p.out, raw...)
-				continue
+			if rv.IsValid() && rv.CanInterface() {
+				switch raw := rv.Interface().(type) {
+				case []byte:
+					p.out = append(p.out, raw...)
+					continue
+				case string:
+					p.out = append(p.out, raw...)
+					continue
+				}
 			}
 
 		case fElement, fElement | fAny:

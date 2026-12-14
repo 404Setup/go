@@ -339,18 +339,20 @@ func buildXmlDecodePlan(rt reflect.Type, at *abi.Type, visiting map[*abi.Type]*x
 			if e.mode&fElement == 0 {
 				continue
 			}
+			eTop := e.name.Local
+			if len(e.parents) > 0 {
+				eTop = e.parents[0]
+			}
 			for j := 0; j < i; j++ {
 				prev := &p.elems[j]
 				if prev.mode&fElement == 0 {
 					continue
 				}
-				if len(e.parents) == 0 && len(prev.parents) == 0 {
-					if prev.name.Local == e.name.Local {
-						e.shadowedByEarlier = true
-						e.openTag = ""
-						break
-					}
-				} else if len(e.parents) > 0 && len(prev.parents) > 0 && prev.parents[0] == e.parents[0] {
+				prevTop := prev.name.Local
+				if len(prev.parents) > 0 {
+					prevTop = prev.parents[0]
+				}
+				if prevTop == eTop {
 					e.shadowedByEarlier = true
 					e.openTag = ""
 					break
