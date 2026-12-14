@@ -1472,5 +1472,54 @@ func TestFastV2AuditRegressions(t *testing.T) {
 			t.Fatalf("InputOffset = %d consumed past error to end", off)
 		}
 	})
+
+	t.Run("UnmarshalCustomSliceErrorLengthParity", func(t *testing.T) {
+		forceReflect := WithUnmarshalers(
+			UnmarshalFromFunc(func(*jsontext.Decoder, *struct{ dummy int }) error {
+				return nil
+			}),
+		)
+		for _, tc := range []struct {
+			name    string
+			origLen int
+			wantLen int
+		}{
+			{name: "zeroLenWithCap", origLen: 0, wantLen: 2},
+			{name: "longerOrigLen", origLen: 3, wantLen: 2},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				bFast := []v2NegErrInt{91, 92, 93, 94}
+				sFast := bFast[:tc.origLen]
+				errFast := Unmarshal([]byte(`[1, -5]`), &sFast)
+
+				bRefl := []v2NegErrInt{91, 92, 93, 94}
+				sRefl := bRefl[:tc.origLen]
+				errRefl := Unmarshal([]byte(`[1, -5]`), &sRefl, forceReflect)
+
+				if (errFast == nil) != (errRefl == nil) || errFast == nil {
+					t.Fatalf("err mismatch: fast=%v refl=%v", errFast, errRefl)
+				}
+				if len(sFast) != len(sRefl) || len(sFast) != tc.wantLen {
+					t.Fatalf("len mismatch: fast=%d refl=%d want=%d", len(sFast), len(sRefl), tc.wantLen)
+				}
+				if sFast[0] != sRefl[0] || sFast[1] != sRefl[1] {
+					t.Fatalf("elem mismatch: fast=%v refl=%v", sFast, sRefl)
+				}
+			})
+		}
+	})
 }
 
+type v2NegErrInt int
+
+func (v *v2NegErrInt) UnmarshalJSON(b []byte) error {
+	n, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil {
+		return err
+	}
+	if n < 0 {
+		return errors.New("negative")
+	}
+	*v = v2NegErrInt(n)
+	return nil
+}

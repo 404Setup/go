@@ -6075,6 +6075,8 @@ func (d *fastDecoder) unmarshalSlice(p *fastUnmarshalPlan, ptr unsafe.Pointer, d
 		if err := d.unmarshal(elemPlan, elemPtr, depth); err != nil {
 			if origLen <= sh.Cap && d.invokedCustom == 0 {
 				sh.Len = origLen
+			} else if d.invokedCustom > 0 && i+1 <= sh.Cap {
+				sh.Len = i + 1
 			}
 			return wrapFastUnmarshalPath(err, strconv.Itoa(i))
 		}
@@ -6083,6 +6085,8 @@ func (d *fastDecoder) unmarshalSlice(p *fastUnmarshalPlan, ptr unsafe.Pointer, d
 		if d.pos >= len(d.data) {
 			if origLen <= sh.Cap && d.invokedCustom == 0 {
 				sh.Len = origLen
+			} else if d.invokedCustom > 0 && i <= sh.Cap {
+				sh.Len = i
 			}
 			return errFastFallback
 		}
@@ -6097,6 +6101,8 @@ func (d *fastDecoder) unmarshalSlice(p *fastUnmarshalPlan, ptr unsafe.Pointer, d
 		}
 		if origLen <= sh.Cap && d.invokedCustom == 0 {
 			sh.Len = origLen
+		} else if d.invokedCustom > 0 && i <= sh.Cap {
+			sh.Len = i
 		}
 		return errFastFallback
 	}
