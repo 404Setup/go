@@ -420,6 +420,28 @@ func fastMathIdentities(a, b, x float64) (float64, float64, float64, float64) {
 	return r1, r2, r3, r4
 }
 
+//go:noinline
+func matmulShortPreInit(a, b, c *[64][64]int) int {
+	i := 0
+	for ; i < 64; i++ {
+		for j := 0; j < 64; j++ {
+			for k := 0; k < 64; k++ {
+				c[i][j] += a[i][k] * b[k][j]
+			}
+		}
+	}
+	return i
+}
+
+//go:noinline
+func aliasForwardByteLoop(buf []byte) {
+	a := buf[1:65]
+	b := buf[0:64]
+	for i := 0; i < 64; i++ {
+		a[i] = b[i] + 1
+	}
+}
+
 func approxEqual(a, b, tol float64) bool {
 	if math.IsNaN(a) && math.IsNaN(b) {
 		return true
@@ -864,6 +886,31 @@ func main() {
 
 	// 9. Fast-math algebraic identities.
 	r1, r2, r3, r4 := fastMathIdentities(7.5, 3.0, 19.25)
+
+	// 10. Pre-init matmul post-loop index preservation and elemSize==1 overlapping alias guard.
+	var pa, pb, pc [64][64]int
+	for ii := 0; ii < 64; ii++ {
+		pa[ii][ii] = 2
+		pb[ii][ii] = 3
+	}
+	if endI := matmulShortPreInit(&pa, &pb, &pc); endI != 64 || pc[0][0] != 6 || pc[63][63] != 6 {
+		panic(fmt.Sprintf("matmulShortPreInit failed: endI=%d c[0][0]=%d c[63][63]=%d", endI, pc[0][0], pc[63][63]))
+	}
+	abuf := make([]byte, 65)
+	aref := make([]byte, 65)
+	for ii := range abuf {
+		abuf[ii] = byte(ii)
+		aref[ii] = byte(ii)
+	}
+	aliasForwardByteLoop(abuf)
+	for ii := 0; ii < 64; ii++ {
+		aref[ii+1] = aref[ii] + 1
+	}
+	for ii := range abuf {
+		if abuf[ii] != aref[ii] {
+			panic(fmt.Sprintf("aliasForwardByteLoop mismatch at %d: got=%d want=%d", ii, abuf[ii], aref[ii]))
+		}
+	}
 
 	maxDepth := ptrDepth
 	if valDepth > maxDepth {

@@ -320,6 +320,11 @@ func reorderLoopWithInit(fn *ir.Func, outer *ir.ForStmt, outerPreInit *ir.Assign
 
 	// Try 3-nested matrix-multiply interchange + tiling before 2D interchange.
 	if rep := reorderMatmul(fn, outer, inner, i, ilo, ihi, j, jlo, jhi); rep != nil {
+		if outerPreInit != nil {
+			pos := outer.Pos()
+			endAssign := typecheck.Stmt(fn, ir.NewAssignStmt(pos, i, ir.NewInt(pos, ihi)))
+			return typecheck.Stmt(fn, ir.NewBlockStmt(pos, []ir.Node{rep, endAssign}))
+		}
 		return rep
 	}
 	if outerPreInit != nil || innerPreInit != nil || len(outer.Body) != 1 {

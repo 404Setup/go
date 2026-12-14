@@ -1087,7 +1087,7 @@ func vectorizeLoop(f *ssa.Func, iv indVar) bool {
 	trips := vecTripIf.NewValue2(pos, ssaop.OpSub64, uint64T, maxExcl64, lo64)
 	stepConst := f.ConstInt64(uint64T, vecStep)
 	hasVecTrips := vecTripIf.NewValue2(pos, ssaop.OpLeq64U, boolT, stepConst, trips)
-	if len(aliasPairs) > 0 && elemSize > 1 {
+	if len(aliasPairs) > 0 {
 		maxSafeTrips := f.ConstInt64(uint64T, int64(1)<<60)
 		safeTrips := vecTripIf.NewValue2(pos, ssaop.OpLeq64U, boolT, trips, maxSafeTrips)
 		hasVecTrips = vecTripIf.NewValue2(pos, ssaop.OpAndB, boolT, hasVecTrips, safeTrips)
