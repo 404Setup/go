@@ -190,13 +190,7 @@ func workerTypes2Lookup(pr pkgbits.PkgDecoder, packages map[string]*types2.Packa
 			}
 			continue
 		}
-		if !d.wasComplete {
-			if d.pkg.Complete() || base.Flag.Cfg.PackagePack[d.path] != "" || base.Flag.Cfg.PackageFile[d.path] != "" {
-				return nil, false
-			}
-			continue
-		}
-		if !d.pkg.Complete() {
+		if !d.wasComplete || !d.pkg.Complete() {
 			return nil, false
 		}
 		if d.fromPack == "" && d.fromFile == "" {
@@ -223,34 +217,70 @@ func workerTypes2Store(pr pkgbits.PkgDecoder, pkg2 *types2.Package, packages map
 	if !base.WorkerMode || pkg2 == nil || packages == nil {
 		return
 	}
-	if len(workerTypes2Cache) >= maxWorkerTypes2CacheEntries {
-		resetWorkerTypes2Cache()
-	}
+	pkgPath := pr.PkgPath()
 	n := pr.NumElems(pkgbits.SectionPkg)
 	deps := make([]workerTypes2PkgDep, 0, n)
+	seen := make(map[string]bool, n)
+	var addDep func(p string, dp *types2.Package, fromPack, fromFile string, fp [8]byte) bool
+	addDep = func(p string, dp *types2.Package, fromPack, fromFile string, fp [8]byte) bool {
+		if p == "" || p == "builtin" || p == "unsafe" || p == pkgPath {
+			return true
+		}
+		if dp == nil || !dp.Complete() || packages[p] != dp {
+			return false
+		}
+		if seen[p] {
+			return true
+		}
+		seen[p] = true
+		if de, ok := workerTypes2Cache[p]; ok && de.pkg == dp {
+			if fp == ([8]byte{}) {
+				fp = de.fp
+			}
+			for _, td := range de.deps {
+				if !td.wasComplete || !addDep(td.path, td.pkg, td.fromPack, td.fromFile, td.fp) {
+					return false
+				}
+			}
+		} else {
+			for _, imp := range dp.Imports() {
+				if imp == nil || imp == types2.Unsafe {
+					continue
+				}
+				ip := imp.Path()
+				if !addDep(ip, imp, base.Flag.Cfg.PackagePack[ip], base.Flag.Cfg.PackageFile[ip], [8]byte{}) {
+					return false
+				}
+			}
+		}
+		deps = append(deps, workerTypes2PkgDep{
+			path:        p,
+			fp:          fp,
+			fromPack:    fromPack,
+			fromFile:    fromFile,
+			wasComplete: true,
+			pkg:         dp,
+		})
+		return true
+	}
 	for i := pkgbits.Index(0); i < pkgbits.Index(n); i++ {
 		r := pr.TempDecoder(pkgbits.SectionPkg, i, pkgbits.SyncPkgDef)
 		p := r.String()
-		if p == "" || p == "builtin" || p == "unsafe" {
+		if p == "" || p == "builtin" || p == "unsafe" || p == pkgPath {
 			continue
 		}
-		if dp := packages[p]; dp != nil {
-			var fp [8]byte
-			if de, ok := workerTypes2Cache[p]; ok && de.pkg == dp {
-				fp = de.fp
-			}
-			deps = append(deps, workerTypes2PkgDep{
-				path:        p,
-				fp:          fp,
-				fromPack:    base.Flag.Cfg.PackagePack[p],
-				fromFile:    base.Flag.Cfg.PackageFile[p],
-				wasComplete: dp.Complete(),
-				pkg:         dp,
-			})
+		dp := packages[p]
+		if dp == nil {
+			continue
+		}
+		if !addDep(p, dp, base.Flag.Cfg.PackagePack[p], base.Flag.Cfg.PackageFile[p], [8]byte{}) {
+			return
 		}
 	}
+	if len(workerTypes2Cache) >= maxWorkerTypes2CacheEntries {
+		resetWorkerTypes2Cache()
+	}
 	fp := pr.Fingerprint()
-	pkgPath := pr.PkgPath()
 	workerPkgFingerprints[pkgPath] = fp
 	workerTypes2Cache[pkgPath] = workerTypes2Entry{
 		fp:   fp,
@@ -258,4 +288,3 @@ func workerTypes2Store(pr pkgbits.PkgDecoder, pkg2 *types2.Package, packages map
 		deps: deps,
 	}
 }
-

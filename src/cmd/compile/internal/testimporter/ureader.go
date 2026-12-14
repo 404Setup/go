@@ -440,7 +440,8 @@ func (pr *pkgReader) objIdx(idx pkgbits.Index, fromRoot bool) (*types2.Package, 
 		return objPkg, objName, nil
 	}
 
-	if fromRoot && objPkg != pr.rootPkg {
+	isBundledSimd := objPkg != nil && (objPkg.Path() == "simd" || objPkg.Path() == "simd/internal/bridge")
+	if fromRoot && objPkg != pr.rootPkg && (!isBundledSimd || objPkg.Complete()) {
 		return objPkg, objName, nil
 	}
 
