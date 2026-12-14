@@ -20,11 +20,13 @@ type pkgReader struct {
 
 	ctxt        *types2.Context
 	imports     map[string]*types2.Package
+	rootPkg     *types2.Package
 	enableAlias bool // whether to use aliases
 
-	posBases []*syntax.PosBase
-	pkgs     []*types2.Package
-	typs     []types2.Type
+	posBases    []*syntax.PosBase
+	pkgs        []*types2.Package
+	typs        []types2.Type
+	foreignObjs map[pkgbits.Index]types2.Object
 }
 
 func ReadPackage(ctxt *types2.Context, imports map[string]*types2.Package, input pkgbits.PkgDecoder) *types2.Package {
@@ -42,6 +44,7 @@ func ReadPackage(ctxt *types2.Context, imports map[string]*types2.Package, input
 
 	r := pr.newReader(pkgbits.SectionMeta, pkgbits.PublicRootIdx, pkgbits.SyncPublic)
 	pkg := r.pkg()
+	pr.rootPkg = pkg
 
 	if r.Version().Has(pkgbits.HasInit) {
 		r.Bool()
@@ -56,7 +59,7 @@ func ReadPackage(ctxt *types2.Context, imports map[string]*types2.Package, input
 		if r.Version().Has(pkgbits.DerivedFuncInstance) {
 			assert(!r.Bool())
 		}
-		objPkg, _ := r.p.objIdx(r.Reloc(pkgbits.SectionObj))
+		objPkg, _, _ := r.p.objIdx(r.Reloc(pkgbits.SectionObj), true)
 		assert(r.Len() == 0)
 		if objPkg != nil {
 			switch objPkg.Path() {
@@ -405,8 +408,10 @@ func (r *reader) obj() (types2.Object, []types2.Type) {
 		assert(!r.Bool())
 	}
 
-	pkg, name := r.p.objIdx(r.Reloc(pkgbits.SectionObj))
-	obj := pkg.Scope().Lookup(name)
+	pkg, name, obj := r.p.objIdx(r.Reloc(pkgbits.SectionObj), false)
+	if obj == nil {
+		obj = pkg.Scope().Lookup(name)
+	}
 
 	targs := make([]types2.Type, r.Len())
 	for i := range targs {
@@ -416,7 +421,7 @@ func (r *reader) obj() (types2.Object, []types2.Type) {
 	return obj, targs
 }
 
-func (pr *pkgReader) objIdx(idx pkgbits.Index) (*types2.Package, string) {
+func (pr *pkgReader) objIdx(idx pkgbits.Index, fromRoot bool) (*types2.Package, string, types2.Object) {
 	var objPkg *types2.Package
 	var objName string
 	var tag pkgbits.CodeObj
@@ -432,129 +437,152 @@ func (pr *pkgReader) objIdx(idx pkgbits.Index) (*types2.Package, string) {
 
 	if tag == pkgbits.ObjStub {
 		base.Assertf(objPkg == nil || objPkg == types2.Unsafe, "unexpected stub package: %v", objPkg)
-		return objPkg, objName
+		return objPkg, objName, nil
+	}
+
+	if fromRoot && objPkg != pr.rootPkg {
+		return objPkg, objName, nil
+	}
+
+	if !fromRoot && objPkg != pr.rootPkg && objPkg.Complete() {
+		if obj := objPkg.Scope().Lookup(objName); obj != nil {
+			return objPkg, objName, obj
+		}
+		if obj := pr.foreignObjs[idx]; obj != nil {
+			return objPkg, objName, obj
+		}
+		obj := pr.decodeObj(idx, objPkg, objName, tag)
+		if pr.foreignObjs == nil {
+			pr.foreignObjs = make(map[pkgbits.Index]types2.Object)
+		}
+		pr.foreignObjs[idx] = obj
+		return objPkg, objName, obj
 	}
 
 	objPkg.Scope().InsertLazy(objName, func() types2.Object {
-		dict := pr.objDictIdx(idx)
-
-		r := pr.newReader(pkgbits.SectionObj, idx, pkgbits.SyncObject1)
-		r.dict = dict
-
-		switch tag {
-		default:
-			panic("weird")
-
-		case pkgbits.ObjAlias:
-			pos := r.pos()
-			var tparams []*types2.TypeParam
-			if r.Version().Has(pkgbits.AliasTypeParamNames) {
-				tparams = r.typeParamNames(false, false)
-			}
-			typ := r.typ()
-			return newAliasTypeName(pr.enableAlias, pos, objPkg, objName, typ, tparams)
-
-		case pkgbits.ObjConst:
-			pos := r.pos()
-			typ := r.typ()
-			val := r.Value()
-			return types2.NewConst(pos, objPkg, objName, typ, val)
-
-		case pkgbits.ObjFunc:
-			pos := r.pos()
-			if r.Version().Has(pkgbits.GenericMethods) {
-				assert(!r.Bool()) // generic methods are read in their defining type
-			}
-			tparams := r.typeParamNames(false, false)
-			sig := r.signature(nil, nil, tparams)
-			return types2.NewFunc(pos, objPkg, objName, sig)
-
-		case pkgbits.ObjType:
-			pos := r.pos()
-
-			return types2.NewTypeNameLazy(pos, objPkg, objName, func(_ *types2.Named) ([]*types2.TypeParam, types2.Type, []*types2.Func, []func()) {
-				tparams := r.typeParamNames(true, false)
-
-				// TODO(mdempsky): Rewrite receiver types to underlying is an
-				// Interface? The go/types importer does this (I think because
-				// unit tests expected that), but cmd/compile doesn't care
-				// about it, so maybe we can avoid worrying about that here.
-				underlying := r.typ().Underlying()
-
-				type indexedMethod struct {
-					index int // (or -1 in V4)
-					fn    *types2.Func
-				}
-				var methods []indexedMethod
-
-				if r.Version().Has(pkgbits.GenericMethods) {
-					// V4 (go1.27.0) emitted all non-generic methods
-					// before all generic ones, discarding source
-					// order: a bug (go.dev/issue/81188).
-					// V5 (go1.27.x) fixes it by emitting an explicit
-					// index along with each method.
-
-					// ordinary methods
-					for range r.Len() {
-						idx, m := r.method(true)
-						methods = append(methods, indexedMethod{idx, m})
-					}
-
-					// generic methods
-					for range r.Len() {
-						// Careful: objIdx is used to read in package-scoped declarations, which
-						// methods are not. Instead, decode it here. This makes it easier to
-						// associate it with the type and avoids the main objIdx loop.
-						idx := r.Reloc(pkgbits.SectionObj)
-
-						t := pr.tempReader(pkgbits.SectionObj, idx, pkgbits.SyncObject1)
-						t.dict = pr.objDictIdx(idx)
-
-						pos := t.pos()
-						assert(t.Bool()) // generic method
-						pkg, name := t.selector()
-						rtparams := t.typeParamNames(true, true)
-						recv := t.param()
-						methodIdx := -1
-						if r.Version().Has(pkgbits.PreserveMethodOrder) {
-							methodIdx = t.Len()
-						}
-						tparams := t.typeParamNames(true, false)
-						sig := t.signature(recv, rtparams, tparams)
-
-						r.delayed = append(r.delayed, t.delayed...) // propagate before retiring
-						pr.retireReader(t)
-						methods = append(methods, indexedMethod{methodIdx, types2.NewFunc(pos, pkg, name, sig)})
-					}
-
-					if r.Version().Has(pkgbits.PreserveMethodOrder) {
-						slices.SortFunc(methods, func(a, b indexedMethod) int {
-							return cmp.Compare(a.index, b.index)
-						})
-					}
-				} else {
-					for range r.Len() {
-						_, m := r.method(true)
-						methods = append(methods, indexedMethod{-1, m})
-					}
-				}
-
-				funcs := make([]*types2.Func, len(methods))
-				for i, m := range methods {
-					funcs[i] = m.fn
-				}
-
-				return tparams, underlying, funcs, r.delayed
-			})
-
-		case pkgbits.ObjVar:
-			pos := r.pos()
-			typ := r.typ()
-			return types2.NewVar(pos, objPkg, objName, typ)
-		}
+		return pr.decodeObj(idx, objPkg, objName, tag)
 	})
 
-	return objPkg, objName
+	return objPkg, objName, nil
+}
+
+func (pr *pkgReader) decodeObj(idx pkgbits.Index, objPkg *types2.Package, objName string, tag pkgbits.CodeObj) types2.Object {
+	dict := pr.objDictIdx(idx)
+
+	r := pr.newReader(pkgbits.SectionObj, idx, pkgbits.SyncObject1)
+	r.dict = dict
+
+	switch tag {
+	default:
+		panic("weird")
+
+	case pkgbits.ObjAlias:
+		pos := r.pos()
+		var tparams []*types2.TypeParam
+		if r.Version().Has(pkgbits.AliasTypeParamNames) {
+			tparams = r.typeParamNames(false, false)
+		}
+		typ := r.typ()
+		return newAliasTypeName(pr.enableAlias, pos, objPkg, objName, typ, tparams)
+
+	case pkgbits.ObjConst:
+		pos := r.pos()
+		typ := r.typ()
+		val := r.Value()
+		return types2.NewConst(pos, objPkg, objName, typ, val)
+
+	case pkgbits.ObjFunc:
+		pos := r.pos()
+		if r.Version().Has(pkgbits.GenericMethods) {
+			assert(!r.Bool()) // generic methods are read in their defining type
+		}
+		tparams := r.typeParamNames(false, false)
+		sig := r.signature(nil, nil, tparams)
+		return types2.NewFunc(pos, objPkg, objName, sig)
+
+	case pkgbits.ObjType:
+		pos := r.pos()
+
+		return types2.NewTypeNameLazy(pos, objPkg, objName, func(_ *types2.Named) ([]*types2.TypeParam, types2.Type, []*types2.Func, []func()) {
+			tparams := r.typeParamNames(true, false)
+
+			// TODO(mdempsky): Rewrite receiver types to underlying is an
+			// Interface? The go/types importer does this (I think because
+			// unit tests expected that), but cmd/compile doesn't care
+			// about it, so maybe we can avoid worrying about that here.
+			underlying := r.typ().Underlying()
+
+			type indexedMethod struct {
+				index int // (or -1 in V4)
+				fn    *types2.Func
+			}
+			var methods []indexedMethod
+
+			if r.Version().Has(pkgbits.GenericMethods) {
+				// V4 (go1.27.0) emitted all non-generic methods
+				// before all generic ones, discarding source
+				// order: a bug (go.dev/issue/81188).
+				// V5 (go1.27.x) fixes it by emitting an explicit
+				// index along with each method.
+
+				// ordinary methods
+				for range r.Len() {
+					idx, m := r.method(true)
+					methods = append(methods, indexedMethod{idx, m})
+				}
+
+				// generic methods
+				for range r.Len() {
+					// Careful: objIdx is used to read in package-scoped declarations, which
+					// methods are not. Instead, decode it here. This makes it easier to
+					// associate it with the type and avoids the main objIdx loop.
+					idx := r.Reloc(pkgbits.SectionObj)
+
+					t := pr.tempReader(pkgbits.SectionObj, idx, pkgbits.SyncObject1)
+					t.dict = pr.objDictIdx(idx)
+
+					pos := t.pos()
+					assert(t.Bool()) // generic method
+					pkg, name := t.selector()
+					rtparams := t.typeParamNames(true, true)
+					recv := t.param()
+					methodIdx := -1
+					if r.Version().Has(pkgbits.PreserveMethodOrder) {
+						methodIdx = t.Len()
+					}
+					tparams := t.typeParamNames(true, false)
+					sig := t.signature(recv, rtparams, tparams)
+
+					r.delayed = append(r.delayed, t.delayed...) // propagate before retiring
+					pr.retireReader(t)
+					methods = append(methods, indexedMethod{methodIdx, types2.NewFunc(pos, pkg, name, sig)})
+				}
+
+				if r.Version().Has(pkgbits.PreserveMethodOrder) {
+					slices.SortFunc(methods, func(a, b indexedMethod) int {
+						return cmp.Compare(a.index, b.index)
+					})
+				}
+			} else {
+				for range r.Len() {
+					_, m := r.method(true)
+					methods = append(methods, indexedMethod{-1, m})
+				}
+			}
+
+			funcs := make([]*types2.Func, len(methods))
+			for i, m := range methods {
+				funcs[i] = m.fn
+			}
+
+			return tparams, underlying, funcs, r.delayed
+		})
+
+	case pkgbits.ObjVar:
+		pos := r.pos()
+		typ := r.typ()
+		return types2.NewVar(pos, objPkg, objName, typ)
+	}
 }
 
 func (pr *pkgReader) objDictIdx(idx pkgbits.Index) *readerDict {

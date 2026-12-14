@@ -126,11 +126,12 @@ type workerTypes2Entry struct {
 }
 
 type workerTypes2PkgDep struct {
-	path     string
-	fp       [8]byte
-	fromPack string
-	fromFile string
-	pkg      *types2.Package
+	path        string
+	fp          [8]byte
+	fromPack    string
+	fromFile    string
+	wasComplete bool
+	pkg         *types2.Package
 }
 
 var (
@@ -189,8 +190,14 @@ func workerTypes2Lookup(pr pkgbits.PkgDecoder, packages map[string]*types2.Packa
 			}
 			continue
 		}
-		if !d.pkg.Complete() {
+		if !d.wasComplete {
+			if d.pkg.Complete() || base.Flag.Cfg.PackagePack[d.path] != "" || base.Flag.Cfg.PackageFile[d.path] != "" {
+				return nil, false
+			}
 			continue
+		}
+		if !d.pkg.Complete() {
+			return nil, false
 		}
 		if d.fromPack == "" && d.fromFile == "" {
 			return nil, false
@@ -204,7 +211,7 @@ func workerTypes2Lookup(pr pkgbits.PkgDecoder, packages map[string]*types2.Packa
 		}
 	}
 	for _, d := range e.deps {
-		if packages[d.path] == nil {
+		if d.wasComplete && d.pkg.Complete() && packages[d.path] == nil {
 			packages[d.path] = d.pkg
 		}
 	}
@@ -233,11 +240,12 @@ func workerTypes2Store(pr pkgbits.PkgDecoder, pkg2 *types2.Package, packages map
 				fp = de.fp
 			}
 			deps = append(deps, workerTypes2PkgDep{
-				path:     p,
-				fp:       fp,
-				fromPack: base.Flag.Cfg.PackagePack[p],
-				fromFile: base.Flag.Cfg.PackageFile[p],
-				pkg:      dp,
+				path:        p,
+				fp:          fp,
+				fromPack:    base.Flag.Cfg.PackagePack[p],
+				fromFile:    base.Flag.Cfg.PackageFile[p],
+				wasComplete: dp.Complete(),
+				pkg:         dp,
 			})
 		}
 	}
