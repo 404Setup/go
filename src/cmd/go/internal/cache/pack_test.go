@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"os"
 	"path/filepath"
 	"strings"
@@ -770,5 +771,38 @@ func TestOutputFileFlushesPendingAsync(t *testing.T) {
 	}
 	if !bytes.Equal(got, payload) {
 		t.Fatalf("OutputFile payload mismatch: len=%d, want %d", len(got), len(payload))
+	}
+}
+
+func TestDecodePackOverflowBounds(t *testing.T) {
+	// 1. pidx slot whose packOff wraps uint64 when adding packHeaderSize + storedSize.
+	var sl [pidxSlotSize]byte
+	binary.LittleEndian.PutUint64(sl[32:40], ^uint64(0)-packHeaderSize+1)
+	binary.LittleEndian.PutUint32(sl[40:44], 0)
+	binary.LittleEndian.PutUint32(sl[44:48], 0)
+	binary.LittleEndian.PutUint64(sl[48:56], 1)
+	binary.LittleEndian.PutUint32(sl[56:60], pidxFlagOcc)
+	binary.LittleEndian.PutUint32(sl[60:64], crc32.ChecksumIEEE(sl[0:60]))
+	if _, _, _, _, _, _, ok := decodePidxSlot(sl[:]); ok {
+		t.Fatal("decodePidxSlot unexpectedly accepted wrapping packOff")
+	}
+
+	// 2. pidx slot with oversized high-bit storedSize/rawSize.
+	binary.LittleEndian.PutUint64(sl[32:40], packFileHeaderSize)
+	binary.LittleEndian.PutUint32(sl[40:44], 0x80000001)
+	binary.LittleEndian.PutUint32(sl[44:48], 0x80000001)
+	binary.LittleEndian.PutUint32(sl[60:64], crc32.ChecksumIEEE(sl[0:60]))
+	if _, _, _, _, _, _, ok := decodePidxSlot(sl[:]); ok {
+		t.Fatal("decodePidxSlot unexpectedly accepted oversized storedSize/rawSize")
+	}
+
+	// 3. pack entry header with high-bit storedSize/rawSize.
+	var eh [packHeaderSize]byte
+	copy(eh[0:4], packMagic)
+	binary.LittleEndian.PutUint32(eh[36:40], 0x80000001)
+	binary.LittleEndian.PutUint64(eh[40:48], 1)
+	binary.LittleEndian.PutUint32(eh[52:56], 0x80000001)
+	if _, _, _, _, _, _, ok := decodePackEntryHeader(eh[:]); ok {
+		t.Fatal("decodePackEntryHeader unexpectedly accepted high-bit storedSize/rawSize")
 	}
 }

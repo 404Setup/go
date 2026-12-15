@@ -14,6 +14,7 @@ import (
 	"hash/crc32"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"time"
@@ -770,7 +771,9 @@ func decodePidxSlot(src []byte) (out OutputID, packOff uint64, storedSize, rawSi
 	storedSize = binary.LittleEndian.Uint32(src[40:44])
 	rawSize = binary.LittleEndian.Uint32(src[44:48])
 	usedNano = int64(binary.LittleEndian.Uint64(src[48:56]))
-	if usedNano < 0 || packOff < packFileHeaderSize {
+	if usedNano < 0 || packOff < packFileHeaderSize ||
+		rawSize > maxPackPayloadSize || storedSize > maxPackPayloadSize ||
+		packOff > uint64(math.MaxInt64)-packHeaderSize-uint64(storedSize) {
 		return OutputID{}, 0, 0, 0, 0, 0, false
 	}
 	return out, packOff, storedSize, rawSize, usedNano, flags, true
@@ -859,7 +862,7 @@ func decodePackEntryHeader(src []byte) (out OutputID, storedSize uint32, usedNan
 	codecFlags = binary.LittleEndian.Uint32(src[48:52])
 	rawSize = binary.LittleEndian.Uint32(src[52:56])
 	payloadCRC = binary.LittleEndian.Uint32(src[56:60])
-	if usedNano < 0 || int(rawSize) > defaultMaxPackSize || int(storedSize) > defaultMaxPackSize {
+	if usedNano < 0 || rawSize > maxPackPayloadSize || storedSize > maxPackPayloadSize {
 		return OutputID{}, 0, 0, 0, 0, 0, false
 	}
 	return out, storedSize, usedNano, codecFlags, rawSize, payloadCRC, true
@@ -1710,7 +1713,7 @@ func (c *DiskCache) trimPackBucket(shard byte, remove func(mt time.Time) bool, s
 				continue
 			}
 			out, packOff, storedSize, rawSize, usedNano, sFlags, ok := decodePidxSlot(sl)
-			if !ok || packOff+packHeaderSize+uint64(storedSize) > uint64(len(data)) {
+			if !ok || packOff > uint64(len(data)) || packHeaderSize+uint64(storedSize) > uint64(len(data))-packOff {
 				dirty = true
 				continue
 			}
@@ -1758,7 +1761,7 @@ func (c *DiskCache) trimPackBucket(shard byte, remove func(mt time.Time) bool, s
 		off := packFileHeaderSize
 		for off+packHeaderSize <= len(data) {
 			hdrOut, storedSize, usedNano, hCodec, rawSize, pcrc, hdrOK := decodePackEntryHeader(data[off : off+packHeaderSize])
-			if !hdrOK || off+packHeaderSize+int(storedSize) > len(data) {
+			if !hdrOK || int(storedSize) > len(data)-off-packHeaderSize {
 				// Scan forward for next magic header instead of losing trailing valid entries.
 				next := bytes.Index(data[off+1:], []byte(packMagic))
 				if next < 0 {
