@@ -42,10 +42,10 @@ func o3LoopVersion(f *ssa.Func) {
 }
 
 type versionedBoundCheck struct {
-	block    *ssa.Block
-	ctrl     *ssa.Value
-	bound    *ssa.Value
-	need     int64 // require uint(max) + need <= uint(bound) (when need >= 0), else need == -1
+	block     *ssa.Block
+	ctrl      *ssa.Value
+	bound     *ssa.Value
+	need      int64 // require uint(max) + need <= uint(bound) (when need >= 0), else need == -1
 	needHoist bool
 }
 
@@ -239,12 +239,18 @@ func versionLoop(f *ssa.Func, iv indVar, budget *int, done map[*ssa.Block]bool) 
 				orderedChecks = append(orderedChecks, vc)
 
 				s0 := b.Succs[0].B
-				if s0 == exitBlock {
+				if s0 == exitBlock || panicSet[s0] {
 					return false
 				}
-				if s0 != header && !inside[s0] {
-					inside[s0] = true
-					blocks = append(blocks, s0)
+				if s0 != header {
+					// Reject nested internal cycles inside the loop body.
+					if order[s0.ID] >= order[b.ID] {
+						return false
+					}
+					if !inside[s0] {
+						inside[s0] = true
+						blocks = append(blocks, s0)
+					}
 				}
 				continue
 			}
