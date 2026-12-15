@@ -1153,6 +1153,9 @@ func (pc *persistConn) roundTripDone(trace *httptrace.ClientTrace) error {
 		panic("pconn is not in flight")
 	}
 	pc.inFlight = false
+	if !pc.readLoopStarted.Load() && pc.numExpectedResponses > 0 {
+		pc.numExpectedResponses--
+	}
 	pc.reqSeq++
 	pc.reused = true
 	pc.treq.Request = nil
@@ -1958,6 +1961,16 @@ func (pc *persistConn) mapRoundTripError(req *transportRequest, startBytesWritte
 	return err
 }
 
+func (pc *persistConn) mapClosedBeforeWriteError(closed error) error {
+	if pc.writeLoopStarted.Load() {
+		<-pc.writeLoopDone
+	}
+	if cerr := pc.canceled(); cerr != nil {
+		return cerr
+	}
+	return nothingWrittenError{closed}
+}
+
 // errCallerOwnsConn is an internal sentinel error used when we hand
 // off a writable response.Body to the caller. We use this to prevent
 // closing a net.Conn that is now owned by the caller.
@@ -2063,7 +2076,16 @@ func (pc *persistConn) readLoop() {
 		}
 		pc.mu.Unlock()
 
-		rc := <-pc.reqch
+		var rc requestAndChan
+		select {
+		case rc = <-pc.reqch:
+		default:
+			select {
+			case rc = <-pc.reqch:
+			case <-pc.closech:
+				return
+			}
+		}
 		trace := rc.treq.trace
 		cancel := rc.treq.cancel
 
@@ -2653,6 +2675,12 @@ func (pc *persistConn) roundTrip(inReq *transportRequest) (resp *Response, err e
 	testHookEnterRoundTrip()
 
 	pc.mu.Lock()
+	if pc.closed != nil {
+		closed := pc.closed
+		pc.reserved = false
+		pc.mu.Unlock()
+		return nil, pc.mapClosedBeforeWriteError(closed)
+	}
 	if !pc.reserved {
 		select {
 		case <-pc.availch:
@@ -2662,6 +2690,11 @@ func (pc *persistConn) roundTrip(inReq *transportRequest) (resp *Response, err e
 				return nil, err
 			}
 			pc.mu.Lock()
+			if pc.closed != nil {
+				closed := pc.closed
+				pc.mu.Unlock()
+				return nil, pc.mapClosedBeforeWriteError(closed)
+			}
 		}
 	}
 	pc.reserved = false
@@ -2954,19 +2987,36 @@ func (pc *persistConn) roundTrip(inReq *transportRequest) (resp *Response, err e
 
 	if !pc.writeLoopStarted.Load() && continueCh == nil &&
 		(req.Body == nil || req.Body == NoBody) {
+		var stopCancel func() bool
+		if ctxDoneChan != nil {
+			reqCtx := req.ctx
+			if err := reqCtx.Err(); err != nil {
+				pc.mu.Lock()
+				pc.numExpectedResponses--
+				pc.mu.Unlock()
+				return nil, pc.mapRoundTripError(req, startBytesWritten, context.Cause(reqCtx))
+			}
+			stopCancel = context.AfterFunc(reqCtx, func() {
+				pc.cancelRequestAtSeq(reqSeq, context.Cause(reqCtx))
+			})
+		}
+		select {
+		case <-pcClosed:
+			if stopCancel != nil {
+				stopCancel()
+			}
+			pc.mu.Lock()
+			pc.numExpectedResponses--
+			pc.mu.Unlock()
+			return nil, pc.mapRoundTripError(req, startBytesWritten, pc.closed)
+		default:
+		}
 		pc.ensureReadLoop()
 		pc.reqch <- requestAndChan{
 			treq:       req,
 			ch:         pc.resc,
 			addedGzip:  requestedGzip,
 			callerGone: pc.gone,
-		}
-		var stopCancel func() bool
-		if ctxDoneChan != nil {
-			reqCtx := req.ctx
-			stopCancel = context.AfterFunc(reqCtx, func() {
-				pc.cancelRequestAtSeq(reqSeq, context.Cause(reqCtx))
-			})
 		}
 		werr := req.Request.write(pc.bw, pc.isProxy, req.extra, req.addedGzip, req.addedClose, nil)
 		if bre, ok := werr.(requestBodyReadError); ok {
@@ -3072,7 +3122,8 @@ func (pc *persistConn) roundTrip(inReq *transportRequest) (resp *Response, err e
 						return pc.handleResponse(req, startBytesWritten, re)
 					default:
 					}
-					pc.cancelRequest(context.Cause(req.ctx))
+					pc.cancelRequestAtSeq(reqSeq, context.Cause(req.ctx))
+					ctxDoneChan = nil
 				}
 			}
 		}
@@ -3180,6 +3231,7 @@ func (pc *persistConn) roundTrip(inReq *transportRequest) (resp *Response, err e
 			default:
 			}
 			pc.cancelRequest(context.Cause(req.ctx))
+			ctxDoneChan = nil
 		}
 	}
 }
