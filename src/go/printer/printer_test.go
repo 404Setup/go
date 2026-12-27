@@ -36,7 +36,6 @@ const (
 	rawFormat
 	normNumber
 	idempotent
-	allowTypeParams
 )
 
 // format parses src, prints the corresponding AST, verifies the resulting
@@ -184,7 +183,7 @@ var data = []entry{
 	{"complit.input", "complit.x", export},
 	{"go2numbers.input", "go2numbers.golden", idempotent},
 	{"go2numbers.input", "go2numbers.norm", normNumber | idempotent},
-	{"generics.input", "generics.golden", idempotent | allowTypeParams},
+	{"generics.input", "generics.golden", idempotent},
 	{"gobuild1.input", "gobuild1.golden", idempotent},
 	{"gobuild2.input", "gobuild2.golden", idempotent},
 	{"gobuild3.input", "gobuild3.golden", idempotent},
@@ -207,6 +206,16 @@ func TestFiles(t *testing.T) {
 			//check(t, golden, golden, e.mode)
 		})
 	}
+}
+
+// TestManual is for manual one-off testing of testdata/manual.input, typically for debugging.
+// Modify the empty package in testdata/manual.input as desired to debug a formatting issue.
+// Use "go test -run Manual -update" to create/update testdata/manual.golden.
+func TestManual(t *testing.T) {
+	t.Parallel()
+	source := filepath.Join(dataDir, "manual.input")
+	golden := filepath.Join(dataDir, "manual.golden")
+	check(t, source, golden, idempotent)
 }
 
 // TestLineComments, using a simple test case, checks that consecutive line

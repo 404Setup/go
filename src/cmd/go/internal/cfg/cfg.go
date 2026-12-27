@@ -26,6 +26,7 @@ import (
 	"cmd/go/internal/build"
 	"cmd/go/internal/fsys"
 	"cmd/internal/pathcache"
+	"cmd/internal/quoted"
 )
 
 // Global build parameters (used during package load)
@@ -79,6 +80,7 @@ var (
 	BuildLinkshared        bool                    // -linkshared flag
 	BuildMSan              bool                    // -msan flag
 	BuildASan              bool                    // -asan flag
+	BuildTSan              bool                    // C/C++ TSAN enabled via C compiler flags
 	BuildCover             bool                    // -cover flag
 	BuildCoverMode         string                  // -covermode flag
 	BuildCoverPkg          []string                // -coverpkg flag
@@ -102,9 +104,11 @@ var (
 	ModFile    string // -modfile flag
 
 	CmdName string // "build", "install", "list", "mod tidy", etc.
+	TestC   bool   // go test -c flag
 
 	DebugActiongraph  string // -debug-actiongraph flag (undocumented, unstable)
 	DebugTrace        string // -debug-trace flag
+	DebugVetProfile   string // go test -debug-vetprofile: directory into which the analysis profile is written, if enabled
 	DebugVetHermetic  = true // go test -debug-vethermetic: fail analyzers that access files other than their inputs, read environment variables, or change directory
 	DebugRuntimeTrace string // -debug-runtime-trace flag (undocumented, unstable)
 
@@ -198,6 +202,10 @@ func defaultContext() build.Context {
 		ctxt.CgoEnabled = build.CgoBindings
 	}
 	CGOChanged = ctxt.CgoEnabled != defaultCgoEnabled
+	BuildTSan = cgoTSanEnabled(ctxt)
+	if BuildTSan {
+		ctxt.ToolTags = append(ctxt.ToolTags, "tsan")
+	}
 
 	ctxt.OpenFile = func(path string) (io.ReadCloser, error) {
 		return fsys.Open(path)
@@ -217,6 +225,54 @@ func defaultContext() build.Context {
 	}
 
 	return ctxt
+}
+
+// cgoTSanEnabled reports whether C/C++ ThreadSanitizer (-fsanitize=thread)
+// is enabled for ctxt via CC, CGO_CPPFLAGS, or CGO_CFLAGS.
+func cgoTSanEnabled(ctxt build.Context) bool {
+	if ctxt.CgoEnabled != build.CgoEnabled {
+		return false
+	}
+	switch ctxt.GOOS {
+	case "darwin", "freebsd", "linux", "netbsd":
+	default:
+		return false
+	}
+	switch ctxt.GOARCH {
+	case "amd64", "arm64", "loong64", "ppc64le", "riscv64", "s390x":
+	default:
+		return false
+	}
+	tsan := false
+	for _, key := range []string{"CC", "CGO_CPPFLAGS", "CGO_CFLAGS"} {
+		v := Getenv(key)
+		if key == "CC" && v == "" {
+			v = DefaultCC(ctxt.GOOS, ctxt.GOARCH)
+		}
+		args, err := quoted.Split(v)
+		if err != nil {
+			continue
+		}
+		if key == "CC" && len(args) > 0 {
+			args = args[1:]
+		}
+		for _, arg := range args {
+			if list, ok := strings.CutPrefix(arg, "-fsanitize="); ok {
+				for s := range strings.SplitSeq(list, ",") {
+					if s == "thread" {
+						tsan = true
+					}
+				}
+			} else if list, ok := strings.CutPrefix(arg, "-fno-sanitize="); ok {
+				for s := range strings.SplitSeq(list, ",") {
+					if s == "thread" || s == "all" {
+						tsan = false
+					}
+				}
+			}
+		}
+	}
+	return tsan
 }
 
 func init() {
@@ -503,9 +559,18 @@ var (
 	GOAUTH, GOAUTHChanged                       = EnvOrAndChanged("GOAUTH", "netrc")
 )
 
-// RestrictedBuild reports whether GORESTRICTEDBUILD=1 is active for 'go build'.
+// RestrictedBuild reports whether GORESTRICTEDBUILD=1 is active for the current command.
 func RestrictedBuild() bool {
-	return CmdName == "build" && GORESTRICTEDBUILD == "1"
+	if GORESTRICTEDBUILD != "1" {
+		return false
+	}
+	switch CmdName {
+	case "build", "install", "list", "vet", "fix":
+		return true
+	case "test":
+		return TestC
+	}
+	return false
 }
 
 // EnvOrAndChanged returns the environment variable value
@@ -548,7 +613,7 @@ func GetArchEnv() (key, val string, changed bool) {
 		return "GOPPC64", GOPPC64, goPPC64Changed
 	case "riscv64":
 		return "GORISCV64", GORISCV64, goRISCV64Changed
-	case "wasm", "wasm32":
+	case "wasm":
 		return "GOWASM", GOWASM, goWASMChanged
 	}
 	return "", "", false

@@ -150,7 +150,8 @@ type Resolver struct {
 
 	// Dial optionally specifies an alternate dialer for use by
 	// Go's built-in DNS resolver to make TCP and UDP connections
-	// to DNS services. The host in the address parameter will
+	// to DNS services. It is not used by the native resolver.
+	// The host in the address parameter will
 	// always be a literal IP address and not a host name, and the
 	// port in the address parameter will be a literal port number
 	// and not a service name.
@@ -423,10 +424,12 @@ func (r *Resolver) lookupIPAddr(ctx context.Context, network, host string) ([]IP
 		// See https://go.dev/issue/34511.
 		// See https://go.dev/issue/31698.
 		addrs, err := lookupIPReturn(r.Val, err, r.Shared)
-		testHookShuffleRand(len(addrs), func(i, j int) {
-			addrs[i], addrs[j] = addrs[j], addrs[i]
-		})
-		sortByRFC6724(addrs)
+		if alt == nil {
+			testHookShuffleRand(len(addrs), func(i, j int) {
+				addrs[i], addrs[j] = addrs[j], addrs[i]
+			})
+			sortByRFC6724(addrs)
+		}
 		if trace != nil && trace.DNSDone != nil {
 			trace.DNSDone(ipAddrsEface(addrs), r.Shared, err)
 		}
@@ -757,6 +760,13 @@ func (r *Resolver) dial(ctx context.Context, network, server string) (Conn, erro
 	// call back here to translate it. The DNS config parser has
 	// already checked that all the cfg.servers are IP
 	// addresses, which Dial will use without a DNS lookup.
+	//
+	// Clear any nettrace from ctx so dialing the DNS server does not emit
+	// trace events. ConnectStart and ConnectDone should not fire during DNS
+	// lookups, while DNSStart and DNSDone are already handled at this point.
+	if trace, _ := ctx.Value(nettrace.TraceKey{}).(*nettrace.Trace); trace != nil {
+		ctx = context.WithValue(ctx, nettrace.TraceKey{}, nil)
+	}
 	var c Conn
 	var err error
 	if r != nil && r.Dial != nil {

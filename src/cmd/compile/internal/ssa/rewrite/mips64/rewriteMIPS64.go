@@ -5645,23 +5645,8 @@ func rewriteValue_OpMIPS64SGTconst(v *ssa.Value) bool {
 func rewriteValue_OpMIPS64SLLV(v *ssa.Value) bool {
 	v_1 := v.Args[1]
 	v_0 := v.Args[0]
-	// match: (SLLV _ (MOVVconst [c]))
-	// cond: uint64(c)>=64
-	// result: (MOVVconst [0])
-	for {
-		if v_1.Op != ssaop.OpMIPS64MOVVconst {
-			break
-		}
-		c := ssa.AuxIntToInt64(v_1.AuxInt)
-		if !(uint64(c) >= 64) {
-			break
-		}
-		v.Reset(ssaop.OpMIPS64MOVVconst)
-		v.AuxInt = ssa.Int64ToAuxInt(0)
-		return true
-	}
 	// match: (SLLV x (MOVVconst [c]))
-	// result: (SLLVconst x [c])
+	// result: (SLLVconst x [c&63])
 	for {
 		x := v_0
 		if v_1.Op != ssaop.OpMIPS64MOVVconst {
@@ -5669,7 +5654,7 @@ func rewriteValue_OpMIPS64SLLV(v *ssa.Value) bool {
 		}
 		c := ssa.AuxIntToInt64(v_1.AuxInt)
 		v.Reset(ssaop.OpMIPS64SLLVconst)
-		v.AuxInt = ssa.Int64ToAuxInt(c)
+		v.AuxInt = ssa.Int64ToAuxInt(c & 63)
 		v.AddArg(x)
 		return true
 	}
@@ -5695,24 +5680,7 @@ func rewriteValue_OpMIPS64SRAV(v *ssa.Value) bool {
 	v_1 := v.Args[1]
 	v_0 := v.Args[0]
 	// match: (SRAV x (MOVVconst [c]))
-	// cond: uint64(c)>=64
-	// result: (SRAVconst x [63])
-	for {
-		x := v_0
-		if v_1.Op != ssaop.OpMIPS64MOVVconst {
-			break
-		}
-		c := ssa.AuxIntToInt64(v_1.AuxInt)
-		if !(uint64(c) >= 64) {
-			break
-		}
-		v.Reset(ssaop.OpMIPS64SRAVconst)
-		v.AuxInt = ssa.Int64ToAuxInt(63)
-		v.AddArg(x)
-		return true
-	}
-	// match: (SRAV x (MOVVconst [c]))
-	// result: (SRAVconst x [c])
+	// result: (SRAVconst x [c&63])
 	for {
 		x := v_0
 		if v_1.Op != ssaop.OpMIPS64MOVVconst {
@@ -5720,7 +5688,7 @@ func rewriteValue_OpMIPS64SRAV(v *ssa.Value) bool {
 		}
 		c := ssa.AuxIntToInt64(v_1.AuxInt)
 		v.Reset(ssaop.OpMIPS64SRAVconst)
-		v.AuxInt = ssa.Int64ToAuxInt(c)
+		v.AuxInt = ssa.Int64ToAuxInt(c & 63)
 		v.AddArg(x)
 		return true
 	}
@@ -5745,23 +5713,8 @@ func rewriteValue_OpMIPS64SRAVconst(v *ssa.Value) bool {
 func rewriteValue_OpMIPS64SRLV(v *ssa.Value) bool {
 	v_1 := v.Args[1]
 	v_0 := v.Args[0]
-	// match: (SRLV _ (MOVVconst [c]))
-	// cond: uint64(c)>=64
-	// result: (MOVVconst [0])
-	for {
-		if v_1.Op != ssaop.OpMIPS64MOVVconst {
-			break
-		}
-		c := ssa.AuxIntToInt64(v_1.AuxInt)
-		if !(uint64(c) >= 64) {
-			break
-		}
-		v.Reset(ssaop.OpMIPS64MOVVconst)
-		v.AuxInt = ssa.Int64ToAuxInt(0)
-		return true
-	}
 	// match: (SRLV x (MOVVconst [c]))
-	// result: (SRLVconst x [c])
+	// result: (SRLVconst x [c&63])
 	for {
 		x := v_0
 		if v_1.Op != ssaop.OpMIPS64MOVVconst {
@@ -5769,7 +5722,7 @@ func rewriteValue_OpMIPS64SRLV(v *ssa.Value) bool {
 		}
 		c := ssa.AuxIntToInt64(v_1.AuxInt)
 		v.Reset(ssaop.OpMIPS64SRLVconst)
-		v.AuxInt = ssa.Int64ToAuxInt(c)
+		v.AuxInt = ssa.Int64ToAuxInt(c & 63)
 		v.AddArg(x)
 		return true
 	}
@@ -6162,7 +6115,6 @@ func rewriteValue_OpMove(v *ssa.Value) bool {
 	v_1 := v.Args[1]
 	v_0 := v.Args[0]
 	b := v.Block
-	config := b.Func.Config
 	typ := &b.Func.Config.Types
 	// match: (Move [0] _ _ mem)
 	// result: mem
@@ -6565,7 +6517,7 @@ func rewriteValue_OpMove(v *ssa.Value) bool {
 	}
 	// match: (Move [s] {t} dst src mem)
 	// cond: s > 24 && ssa.LogLargeCopyValue(v, s) || t.Alignment()%8 != 0
-	// result: (LoweredMove [t.Alignment()] dst src (ADDVconst <src.Type> src [s-ssa.MoveSize(t.Alignment(), config)]) mem)
+	// result: (LoweredMove [s] {t.Alignment()} dst src mem)
 	for {
 		s := ssa.AuxIntToInt64(v.AuxInt)
 		t := ssa.AuxToType(v.Aux)
@@ -6576,11 +6528,9 @@ func rewriteValue_OpMove(v *ssa.Value) bool {
 			break
 		}
 		v.Reset(ssaop.OpMIPS64LoweredMove)
-		v.AuxInt = ssa.Int64ToAuxInt(t.Alignment())
-		v0 := b.NewValue0(v.Pos, ssaop.OpMIPS64ADDVconst, src.Type)
-		v0.AuxInt = ssa.Int64ToAuxInt(s - ssa.MoveSize(t.Alignment(), config))
-		v0.AddArg(src)
-		v.AddArg4(dst, src, v0, mem)
+		v.AuxInt = ssa.Int64ToAuxInt(s)
+		v.Aux = ssa.Int64ToAux(t.Alignment())
+		v.AddArg3(dst, src, mem)
 		return true
 	}
 	return false
@@ -8521,7 +8471,7 @@ func rewriteValue_OpSelect0(v *ssa.Value) bool {
 	}
 	// match: (Select0 (DIVVU x (MOVVconst [c])))
 	// cond: ssa.IsPowerOfTwo(c)
-	// result: (ANDconst [c-1] x)
+	// result: (AND x (MOVVconst [c-1]))
 	for {
 		if v_0.Op != ssaop.OpMIPS64DIVVU {
 			break
@@ -8536,9 +8486,10 @@ func rewriteValue_OpSelect0(v *ssa.Value) bool {
 		if !(ssa.IsPowerOfTwo(c)) {
 			break
 		}
-		v.Reset(ssaop.OpMIPS64ANDconst)
-		v.AuxInt = ssa.Int64ToAuxInt(c - 1)
-		v.AddArg(x)
+		v.Reset(ssaop.OpMIPS64AND)
+		v0 := b.NewValue0(v.Pos, ssaop.OpMIPS64MOVVconst, typ.UInt64)
+		v0.AuxInt = ssa.Int64ToAuxInt(c - 1)
+		v.AddArg2(x, v0)
 		return true
 	}
 	// match: (Select0 (DIVV (MOVVconst [c]) (MOVVconst [d])))
@@ -8981,7 +8932,6 @@ func rewriteValue_OpZero(v *ssa.Value) bool {
 	v_1 := v.Args[1]
 	v_0 := v.Args[0]
 	b := v.Block
-	config := b.Func.Config
 	typ := &b.Func.Config.Types
 	// match: (Zero [0] _ mem)
 	// result: mem
@@ -9325,7 +9275,7 @@ func rewriteValue_OpZero(v *ssa.Value) bool {
 	}
 	// match: (Zero [s] {t} ptr mem)
 	// cond: s > 8*128 || t.Alignment()%8 != 0
-	// result: (LoweredZero [t.Alignment()] ptr (ADDVconst <ptr.Type> ptr [s-ssa.MoveSize(t.Alignment(), config)]) mem)
+	// result: (LoweredZero [s] {t.Alignment()} ptr mem)
 	for {
 		s := ssa.AuxIntToInt64(v.AuxInt)
 		t := ssa.AuxToType(v.Aux)
@@ -9335,11 +9285,9 @@ func rewriteValue_OpZero(v *ssa.Value) bool {
 			break
 		}
 		v.Reset(ssaop.OpMIPS64LoweredZero)
-		v.AuxInt = ssa.Int64ToAuxInt(t.Alignment())
-		v0 := b.NewValue0(v.Pos, ssaop.OpMIPS64ADDVconst, ptr.Type)
-		v0.AuxInt = ssa.Int64ToAuxInt(s - ssa.MoveSize(t.Alignment(), config))
-		v0.AddArg(ptr)
-		v.AddArg3(ptr, v0, mem)
+		v.AuxInt = ssa.Int64ToAuxInt(s)
+		v.Aux = ssa.Int64ToAux(t.Alignment())
+		v.AddArg2(ptr, mem)
 		return true
 	}
 	return false

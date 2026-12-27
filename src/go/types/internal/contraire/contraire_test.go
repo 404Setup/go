@@ -5,7 +5,7 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build darwin
+//go:build darwin || linux
 
 package contraire
 
@@ -25,7 +25,7 @@ import (
 const (
 	parseErrorIssue = ""
 	panicIssue      = ""
-	crashIssue      = ""
+	crashIssue      = "https://go.dev/issue/82831"
 	hangIssue       = "https://go.dev/issue/83845"
 	invariantIssue  = ""
 )

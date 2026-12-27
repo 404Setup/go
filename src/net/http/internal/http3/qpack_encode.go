@@ -241,7 +241,7 @@ func (qe *qpackEncoder) writeHeadersFrameErr(st *stream, headers func(func(itype
 		start := headerReserve - hdrLen
 		hdr := appendVarint(buf[start:start], uint64(frameTypeHeaders))
 		_ = appendVarint(hdr, uint64(payloadLen))
-		st.Write(buf[start:])
+		_, err = st.Write(buf[start:])
 	}
 	if cap(buf) <= 16*1024 {
 		*bp = buf[:0]
