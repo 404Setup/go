@@ -552,13 +552,13 @@ func nextFreeFastTiny(span *mspan) gclinkptr {
 	const nbytes = 8192
 	const nelems = uint16((nbytes - unsafe.Sizeof(spanInlineMarkBits{})) / elemsize_)
 	var nextFreeFastResult gclinkptr
-	if span.allocCache != 0 {
-		theBit := sys.TrailingZeros64(span.allocCache) // Is there a free object in the allocCache?
+	if aCache := span.allocCache; aCache != 0 {
+		theBit := sys.TrailingZeros64(aCache) // Is there a free object in the allocCache?
 		result := span.freeindex + uint16(theBit)
 		if result < nelems {
 			freeidx := result + 1
 			if !(freeidx%64 == 0 && freeidx != nelems) {
-				span.allocCache >>= uint(theBit + 1)
+				span.allocCache = (aCache >> 1) >> (uint(theBit) & 63)
 				span.freeindex = freeidx
 				span.allocCount++
 				nextFreeFastResult = gclinkptr(uintptr(result)*elemsize_ + span.base())
@@ -570,13 +570,14 @@ func nextFreeFastTiny(span *mspan) gclinkptr {
 
 func nextFreeFastStub(span *mspan, elemsize uintptr) gclinkptr {
 	var nextFreeFastResult gclinkptr
-	if span.allocCache != 0 {
-		theBit := sys.TrailingZeros64(span.allocCache) // Is there a free object in the allocCache?
+	if aCache := span.allocCache; aCache != 0 {
+		theBit := sys.TrailingZeros64(aCache) // Is there a free object in the allocCache?
 		result := span.freeindex + uint16(theBit)
-		if result < span.nelems {
+		nelems := span.nelems
+		if result < nelems {
 			freeidx := result + 1
-			if !(freeidx%64 == 0 && freeidx != span.nelems) {
-				span.allocCache >>= uint(theBit + 1)
+			if !(freeidx%64 == 0 && freeidx != nelems) {
+				span.allocCache = (aCache >> 1) >> (uint(theBit) & 63)
 				span.freeindex = freeidx
 				span.allocCount++
 				nextFreeFastResult = gclinkptr(uintptr(result)*elemsize + span.base())
@@ -639,27 +640,32 @@ func writeHeapBitsSmallStub(span *mspan, x, dataSize uintptr, typ *_type) uintpt
 	i := o / ptrBits
 	j := o % ptrBits
 	var bits uintptr = elemsize / goarch.PtrSize
-	// In the if statement below, we have to do two uintptr writes if the bits
-	// we need to write straddle across two different memory locations. But if
-	// the number of bits we're writing divides evenly into the number of bits
-	// in the uintptr we're writing, this can never happen. Since bitsIsPowerOfTwo
-	// is a compile-time constant in the generated code, in the case where the size is
-	// a power of two less than or equal to ptrBits, the compiler can remove the
-	// 'two writes' branch of the if statement and always do only one write without
-	// the check.
-	var bitsIsPowerOfTwo = bits&(bits-1) == 0
-	if bits > ptrBits || (!bitsIsPowerOfTwo && j+bits > ptrBits) {
-		// Two writes.
-		bits0 := ptrBits - j
-		bits1 := bits - bits0
-		dst0 := (*uintptr)(add(dst, (i+0)*goarch.PtrSize))
-		dst1 := (*uintptr)(add(dst, (i+1)*goarch.PtrSize))
-		*dst0 = (*dst0)&(^uintptr(0)>>bits0) | (src << j)
-		*dst1 = (*dst1)&^((1<<bits1)-1) | (src >> bits0)
+	if goarch.PtrSize == 8 && !goarch.BigEndian && bits == 8 {
+		// 64-byte objects occupy an exact, non-overlapping byte in heapBits.
+		*(*uint8)(add(dst, o>>3)) = uint8(src)
 	} else {
-		// One write.
-		dst := (*uintptr)(add(dst, i*goarch.PtrSize))
-		*dst = (*dst)&^(((1<<(min(bits, ptrBits)))-1)<<j) | (src << j) // We're taking the min so this compiles on 32 bit platforms. But if bits > ptrbits we always take the other branch
+		// In the if statement below, we have to do two uintptr writes if the bits
+		// we need to write straddle across two different memory locations. But if
+		// the number of bits we're writing divides evenly into the number of bits
+		// in the uintptr we're writing, this can never happen. Since bitsIsPowerOfTwo
+		// is a compile-time constant in the generated code, in the case where the size is
+		// a power of two less than or equal to ptrBits, the compiler can remove the
+		// 'two writes' branch of the if statement and always do only one write without
+		// the check.
+		var bitsIsPowerOfTwo = bits&(bits-1) == 0
+		if bits > ptrBits || (!bitsIsPowerOfTwo && j+bits > ptrBits) {
+			// Two writes.
+			bits0 := ptrBits - j
+			bits1 := bits - bits0
+			dst0 := (*uintptr)(add(dst, (i+0)*goarch.PtrSize))
+			dst1 := (*uintptr)(add(dst, (i+1)*goarch.PtrSize))
+			*dst0 = (*dst0)&(^uintptr(0)>>bits0) | (src << j)
+			*dst1 = (*dst1)&^((1<<bits1)-1) | (src >> bits0)
+		} else {
+			// One write.
+			dst := (*uintptr)(add(dst, i*goarch.PtrSize))
+			*dst = (*dst)&^(((1<<(min(bits, ptrBits)))-1)<<j) | (src << j) // We're taking the min so this compiles on 32 bit platforms. But if bits > ptrbits we always take the other branch
+		}
 	}
 
 	const doubleCheck = false

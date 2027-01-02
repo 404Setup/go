@@ -313,3 +313,171 @@ func BenchmarkGCScanSharedPointers(b *testing.B) {
 	}
 	gcOptNodeSink = nil
 }
+
+func TestWriteHeapBitsSmallAlignedSizes(t *testing.T) {
+	// Exercise direct uint8/uint16/uint32/uint64 heapBits writes for 64B, 128B,
+	// 256B, and 512B pointer-containing structs and pointer slices across GC cycles.
+	type obj64 struct {
+		p0 *uint64
+		a  uint64
+		p1 *uint64
+		b  [4]uint64
+		p2 *uint64
+	}
+	type obj128 struct {
+		p0 *uint64
+		a  [5]uint64
+		p1 *uint64
+		b  [8]uint64
+		p2 *uint64
+	}
+	type obj256 struct {
+		p0 *uint64
+		a  [14]uint64
+		p1 *uint64
+		b  [15]uint64
+		p2 *uint64
+	}
+	type obj512 struct {
+		p0 *uint64
+		a  [30]uint64
+		p1 *uint64
+		b  [31]uint64
+		p2 *uint64
+	}
+	if unsafe.Sizeof(obj64{}) != 64 || unsafe.Sizeof(obj128{}) != 128 || unsafe.Sizeof(obj256{}) != 256 || unsafe.Sizeof(obj512{}) != 512 {
+		t.Skip("unexpected struct sizes on non-64-bit platform")
+	}
+
+	const n = 256
+	s64 := make([]*obj64, n)
+	s128 := make([]*obj128, n)
+	s256 := make([]*obj256, n)
+	s512 := make([]*obj512, n)
+	slicePtrs := make([][]*uint64, n)
+
+	mk := func(v uint64) *uint64 {
+		p := new(uint64)
+		*p = v
+		return p
+	}
+	for i := 0; i < n; i++ {
+		base := uint64(i * 100)
+		s64[i] = &obj64{p0: mk(base + 1), p1: mk(base + 2), p2: mk(base + 3)}
+		s128[i] = &obj128{p0: mk(base + 11), p1: mk(base + 12), p2: mk(base + 13)}
+		s256[i] = &obj256{p0: mk(base + 21), p1: mk(base + 22), p2: mk(base + 23)}
+		s512[i] = &obj512{p0: mk(base + 31), p1: mk(base + 32), p2: mk(base + 33)}
+		sl := make([]*uint64, 8<<(i%4)) // 64B, 128B, 256B, 512B backing stores
+		sl[0] = mk(base + 41)
+		sl[len(sl)-1] = mk(base + 42)
+		slicePtrs[i] = sl
+	}
+
+	for round := 0; round < 3; round++ {
+		runtime.GC()
+		for i := 0; i < n; i++ {
+			base := uint64(i * 100)
+			if *s64[i].p0 != base+1 || *s64[i].p1 != base+2 || *s64[i].p2 != base+3 {
+				t.Fatalf("round %d obj64[%d] corrupted", round, i)
+			}
+			if *s128[i].p0 != base+11 || *s128[i].p1 != base+12 || *s128[i].p2 != base+13 {
+				t.Fatalf("round %d obj128[%d] corrupted", round, i)
+			}
+			if *s256[i].p0 != base+21 || *s256[i].p1 != base+22 || *s256[i].p2 != base+23 {
+				t.Fatalf("round %d obj256[%d] corrupted", round, i)
+			}
+			if *s512[i].p0 != base+31 || *s512[i].p1 != base+32 || *s512[i].p2 != base+33 {
+				t.Fatalf("round %d obj512[%d] corrupted", round, i)
+			}
+			sl := slicePtrs[i]
+			if *sl[0] != base+41 || *sl[len(sl)-1] != base+42 {
+				t.Fatalf("round %d slicePtrs[%d] corrupted", round, i)
+			}
+		}
+	}
+}
+
+func TestBatchedSweepReclaimAndNoscanInlineMarks(t *testing.T) {
+	// Stress concurrent allocation during GC mark (markNewObjectInline for noscan
+	// and scan spans), batched reclaimChunk, sweepBatch/sweepSpans, and freeSpansLocked
+	// across mixed live/dead spans and cleanups.
+	var cleaned atomic.Int64
+	var wg sync.WaitGroup
+	const workers = 4
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func(id int) {
+			defer wg.Done()
+			liveNoscan := make([][]byte, 64)
+			liveScan := make([]*gcOptNode, 64)
+			for i := 0; i < 400; i++ {
+				// Mix small noscan spans (16B..512B), small scan spans, and large spans (16KiB..32KiB).
+				b1 := make([]byte, 32)
+				b1[0] = byte(id ^ i)
+				b2 := make([]byte, 256)
+				b2[0] = byte(i)
+				if i%4 == 0 {
+					liveNoscan[i%len(liveNoscan)] = b2
+				}
+				n := &gcOptNode{id: uint64(id*1000 + i)}
+				if i%8 == 0 {
+					n.next = liveScan[(i-1)&63]
+					liveScan[i%len(liveScan)] = n
+				}
+				if i%32 == 0 {
+					tmp := new([32]byte)
+					runtime.AddCleanup(tmp, func(c *atomic.Int64) { c.Add(1) }, &cleaned)
+				}
+				if i%16 == 0 {
+					large := make([]byte, 16<<10)
+					large[0] = byte(i)
+				}
+				if i%50 == 49 {
+					runtime.GC()
+				}
+			}
+			for _, b := range liveNoscan {
+				if b != nil && len(b) != 256 {
+					t.Errorf("corrupted live noscan slice len=%d", len(b))
+				}
+			}
+			for _, n := range liveScan {
+				if n != nil && n.id == ^uint64(0) {
+					t.Errorf("corrupted live scan node")
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	runtime.GC()
+	runtime.GC()
+}
+
+func BenchmarkGCMarkDenseSmallGraph(b *testing.B) {
+	// Dense live graph of 32K small pointer-bearing objects (~1.5 MiB across
+	// packed 8 KiB spans) to measure end-to-end GreenTeaGC scan+mark throughput.
+	const n = 32768
+	nodes := make([]*gcOptNode, n)
+	vals := make([]*uint64, 256)
+	for i := range vals {
+		v := uint64(i)
+		vals[i] = &v
+	}
+	for i := range nodes {
+		nodes[i] = &gcOptNode{
+			id:  uint64(i),
+			aux: vals[i&255],
+		}
+	}
+	for i := range nodes {
+		nodes[i].next = nodes[(i+1)&(n-1)]
+		nodes[i].prev = nodes[(i+137)&(n-1)]
+	}
+	gcOptNodeSink = nodes
+	runtime.GC()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		runtime.GC()
+	}
+	gcOptNodeSink = nil
+}

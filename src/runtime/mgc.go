@@ -561,7 +561,7 @@ func GC() {
 	// complete the cycle and because runtime.GC() is often used
 	// as part of tests and benchmarks to get the system into a
 	// relatively stable and isolated state.
-	for work.cycles.Load() == n+1 && sweepone() != ^uintptr(0) {
+	for work.cycles.Load() == n+1 && !sweepBatch(maxSweepBatch) {
 		Gosched()
 	}
 
@@ -764,7 +764,7 @@ func gcStart(trigger gcTrigger) {
 	//
 	// We check the transition condition continuously here in case
 	// this G gets delayed in to the next GC cycle.
-	for trigger.test() && sweepone() != ^uintptr(0) {
+	for trigger.test() && !sweepBatch(maxSweepBatch) {
 	}
 
 	// Perform GC initialization and the sweep termination
@@ -2124,7 +2124,7 @@ func gcSweep(mode gcMode) bool {
 			pp.mcache.prepareForSweep()
 		}
 		// Sweep all spans eagerly.
-		for sweepone() != ^uintptr(0) {
+		for !sweepBatch(maxSweepBatch) {
 		}
 		// Free workbufs and span rings eagerly.
 		prepareFreeWorkbufs()

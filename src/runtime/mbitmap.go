@@ -433,6 +433,8 @@ func bulkBarrierPreWrite(dst, src, size uintptr, typ *abi.Type) {
 		tp = s.typePointersOf(dst, size)
 	}
 	limit := dst + size
+	next, end := buf.next, buf.end
+	var lastV uintptr
 	if src == 0 {
 		for {
 			var addr uintptr
@@ -442,9 +444,15 @@ func bulkBarrierPreWrite(dst, src, size uintptr, typ *abi.Type) {
 				}
 			}
 			dstx := (*uintptr)(unsafe.Pointer(addr))
-			if v := *dstx; v >= minLegalPointer {
-				p := buf.get1()
-				p[0] = v
+			if v := *dstx; v >= minLegalPointer && v != lastV {
+				lastV = v
+				if next+goarch.PtrSize > end {
+					buf.next = next
+					wbBufFlush()
+					next, end = buf.next, buf.end
+				}
+				*(*uintptr)(unsafe.Pointer(next)) = v
+				next += goarch.PtrSize
 			}
 		}
 	} else {
@@ -458,19 +466,26 @@ func bulkBarrierPreWrite(dst, src, size uintptr, typ *abi.Type) {
 			dstx := (*uintptr)(unsafe.Pointer(addr))
 			srcx := (*uintptr)(unsafe.Pointer(src + (addr - dst)))
 			dstv, srcv := *dstx, *srcx
-			if dstv >= minLegalPointer && srcv >= minLegalPointer {
-				p := buf.get2()
-				p[0] = dstv
-				p[1] = srcv
-			} else if dstv >= minLegalPointer {
-				p := buf.get1()
-				p[0] = dstv
-			} else if srcv >= minLegalPointer {
-				p := buf.get1()
-				p[0] = srcv
+			if (dstv >= minLegalPointer && dstv != lastV) || (srcv >= minLegalPointer && srcv != lastV) {
+				if next+2*goarch.PtrSize > end {
+					buf.next = next
+					wbBufFlush()
+					next, end = buf.next, buf.end
+				}
+				if dstv >= minLegalPointer && dstv != lastV {
+					*(*uintptr)(unsafe.Pointer(next)) = dstv
+					next += goarch.PtrSize
+					lastV = dstv
+				}
+				if srcv >= minLegalPointer && srcv != lastV {
+					*(*uintptr)(unsafe.Pointer(next)) = srcv
+					next += goarch.PtrSize
+					lastV = srcv
+				}
 			}
 		}
 	}
+	buf.next = next
 }
 
 // bulkBarrierPreWriteSrcOnly is like bulkBarrierPreWrite but
@@ -510,6 +525,8 @@ func bulkBarrierPreWriteSrcOnly(dst, src, size uintptr, typ *abi.Type) {
 		tp = s.typePointersOf(dst, size)
 	}
 	limit := dst + size
+	next, end := buf.next, buf.end
+	var lastV uintptr
 	for {
 		var addr uintptr
 		if tp, addr = tp.nextFast(); addr == 0 {
@@ -518,11 +535,18 @@ func bulkBarrierPreWriteSrcOnly(dst, src, size uintptr, typ *abi.Type) {
 			}
 		}
 		srcx := (*uintptr)(unsafe.Pointer(addr - dst + src))
-		if v := *srcx; v >= minLegalPointer {
-			p := buf.get1()
-			p[0] = v
+		if v := *srcx; v >= minLegalPointer && v != lastV {
+			lastV = v
+			if next+goarch.PtrSize > end {
+				buf.next = next
+				wbBufFlush()
+				next, end = buf.next, buf.end
+			}
+			*(*uintptr)(unsafe.Pointer(next)) = v
+			next += goarch.PtrSize
 		}
 	}
+	buf.next = next
 }
 
 // initHeapBits initializes the heap bitmap for a span.
@@ -679,7 +703,18 @@ func (span *mspan) writeHeapBitsSmall(x, dataSize uintptr, typ *_type) (scanSize
 	i := o / ptrBits
 	j := o % ptrBits
 	bits := span.elemsize / goarch.PtrSize
-	if j+bits > ptrBits {
+	if goarch.PtrSize == 8 && !goarch.BigEndian && (bits == 8 || bits == 16 || bits == 32 || bits == 64) {
+		switch bits {
+		case 8:
+			*(*uint8)(add(dst, o>>3)) = uint8(src)
+		case 16:
+			*(*uint16)(add(dst, o>>3)) = uint16(src)
+		case 32:
+			*(*uint32)(add(dst, o>>3)) = uint32(src)
+		case 64:
+			*(*uint64)(add(dst, o>>3)) = uint64(src)
+		}
+	} else if j+bits > ptrBits {
 		// Two writes.
 		bits0 := ptrBits - j
 		bits1 := bits - bits0
@@ -1116,16 +1151,10 @@ func (s *mspan) allocBitsForIndex(allocBitIndex uintptr) markBits {
 // can be used. It then places these 8 bytes into the cached 64 bit
 // s.allocCache.
 func (s *mspan) refillAllocCache(whichByte uint16) {
-	bytes := (*[8]uint8)(unsafe.Pointer(s.allocBits.bytep(uintptr(whichByte))))
-	aCache := uint64(0)
-	aCache |= uint64(bytes[0])
-	aCache |= uint64(bytes[1]) << (1 * 8)
-	aCache |= uint64(bytes[2]) << (2 * 8)
-	aCache |= uint64(bytes[3]) << (3 * 8)
-	aCache |= uint64(bytes[4]) << (4 * 8)
-	aCache |= uint64(bytes[5]) << (5 * 8)
-	aCache |= uint64(bytes[6]) << (6 * 8)
-	aCache |= uint64(bytes[7]) << (7 * 8)
+	aCache := *(*uint64)(unsafe.Pointer(s.allocBits.bytep(uintptr(whichByte))))
+	if goarch.BigEndian {
+		aCache = sys.Bswap64(aCache)
+	}
 	s.allocCache = ^aCache
 }
 
@@ -1448,45 +1477,72 @@ func bulkBarrierBitmap(dst, src, size, maskOffset uintptr, bits *uint8) {
 	shift := word % 8
 
 	buf := &getg().m.p.ptr().wbBuf
+	next, end := buf.next, buf.end
 	b := uint32(*bits) >> shift
 	base := uintptr(0)
 	step := (8 - shift) * goarch.PtrSize
+	var lastV uintptr
+	if src == 0 {
+		for {
+			for b != 0 {
+				i := base + uintptr(sys.TrailingZeros32(b))*goarch.PtrSize
+				if i >= size {
+					buf.next = next
+					return
+				}
+				b &= b - 1
+				if v := *(*uintptr)(unsafe.Pointer(dst + i)); v >= minLegalPointer && v != lastV {
+					lastV = v
+					if next+goarch.PtrSize > end {
+						buf.next = next
+						wbBufFlush()
+						next, end = buf.next, buf.end
+					}
+					*(*uintptr)(unsafe.Pointer(next)) = v
+					next += goarch.PtrSize
+				}
+			}
+			base += step
+			if base >= size {
+				buf.next = next
+				return
+			}
+			bits = addb(bits, 1)
+			b = uint32(*bits)
+			step = 8 * goarch.PtrSize
+		}
+	}
 	for {
 		for b != 0 {
 			i := base + uintptr(sys.TrailingZeros32(b))*goarch.PtrSize
 			if i >= size {
+				buf.next = next
 				return
 			}
 			b &= b - 1
-			dstx := (*uintptr)(unsafe.Pointer(dst + i))
-			if src == 0 {
-				if v := *dstx; v >= minLegalPointer {
-					p := buf.get1()
-					p[0] = v
+			dstv := *(*uintptr)(unsafe.Pointer(dst + i))
+			srcv := *(*uintptr)(unsafe.Pointer(src + i))
+			if (dstv >= minLegalPointer && dstv != lastV) || (srcv >= minLegalPointer && srcv != lastV) {
+				if next+2*goarch.PtrSize > end {
+					buf.next = next
+					wbBufFlush()
+					next, end = buf.next, buf.end
 				}
-			} else {
-				srcx := (*uintptr)(unsafe.Pointer(src + i))
-				dstv, srcv := *dstx, *srcx
-				if dstv >= minLegalPointer && srcv >= minLegalPointer {
-					if dstv == srcv {
-						p := buf.get1()
-						p[0] = dstv
-					} else {
-						p := buf.get2()
-						p[0] = dstv
-						p[1] = srcv
-					}
-				} else if dstv >= minLegalPointer {
-					p := buf.get1()
-					p[0] = dstv
-				} else if srcv >= minLegalPointer {
-					p := buf.get1()
-					p[0] = srcv
+				if dstv >= minLegalPointer && dstv != lastV {
+					*(*uintptr)(unsafe.Pointer(next)) = dstv
+					next += goarch.PtrSize
+					lastV = dstv
+				}
+				if srcv >= minLegalPointer && srcv != lastV {
+					*(*uintptr)(unsafe.Pointer(next)) = srcv
+					next += goarch.PtrSize
+					lastV = srcv
 				}
 			}
 		}
 		base += step
 		if base >= size {
+			buf.next = next
 			return
 		}
 		bits = addb(bits, 1)
@@ -1522,6 +1578,8 @@ func typeBitsBulkBarrier(typ *_type, dst, src, size uintptr) {
 	}
 	ptrmask := getGCMask(typ)
 	buf := &getg().m.p.ptr().wbBuf
+	next, end := buf.next, buf.end
+	var lastV uintptr
 	for base := uintptr(0); base < typ.PtrBytes; base += goarch.PtrSize * 8 {
 		bits := uint32(*ptrmask)
 		ptrmask = addb(ptrmask, 1)
@@ -1531,27 +1589,28 @@ func typeBitsBulkBarrier(typ *_type, dst, src, size uintptr) {
 				break
 			}
 			bits &= bits - 1
-			dstx := (*uintptr)(unsafe.Pointer(dst + i))
-			srcx := (*uintptr)(unsafe.Pointer(src + i))
-			dstv, srcv := *dstx, *srcx
-			if dstv >= minLegalPointer && srcv >= minLegalPointer {
-				if dstv == srcv {
-					p := buf.get1()
-					p[0] = dstv
-				} else {
-					p := buf.get2()
-					p[0] = dstv
-					p[1] = srcv
+			dstv := *(*uintptr)(unsafe.Pointer(dst + i))
+			srcv := *(*uintptr)(unsafe.Pointer(src + i))
+			if (dstv >= minLegalPointer && dstv != lastV) || (srcv >= minLegalPointer && srcv != lastV) {
+				if next+2*goarch.PtrSize > end {
+					buf.next = next
+					wbBufFlush()
+					next, end = buf.next, buf.end
 				}
-			} else if dstv >= minLegalPointer {
-				p := buf.get1()
-				p[0] = dstv
-			} else if srcv >= minLegalPointer {
-				p := buf.get1()
-				p[0] = srcv
+				if dstv >= minLegalPointer && dstv != lastV {
+					*(*uintptr)(unsafe.Pointer(next)) = dstv
+					next += goarch.PtrSize
+					lastV = dstv
+				}
+				if srcv >= minLegalPointer && srcv != lastV {
+					*(*uintptr)(unsafe.Pointer(next)) = srcv
+					next += goarch.PtrSize
+					lastV = srcv
+				}
 			}
 		}
 	}
+	buf.next = next
 }
 
 // countAlloc returns the number of objects allocated in span s by

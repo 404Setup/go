@@ -14,12 +14,33 @@ func ScanSpanPacked(mem unsafe.Pointer, bufp *uintptr, objMarks *gc.ObjMask, siz
 	if CanAVX512() {
 		return ScanSpanPackedAVX512(mem, bufp, objMarks, sizeClass, ptrMask)
 	}
+	if CanAVX2() {
+		return ScanSpanPackedAVX2(mem, bufp, objMarks, sizeClass, ptrMask)
+	}
 	panic("not implemented")
 }
 
 func HasFastScanSpanPacked() bool {
-	return avx512ScanPackedReqsMet
+	return avx512ScanPackedReqsMet || avx2ScanPackedReqsMet
 }
+
+// -- AVX2 --
+
+func CanAVX2() bool {
+	return avx2ScanPackedReqsMet
+}
+
+func ScanSpanPackedAVX2(mem unsafe.Pointer, bufp *uintptr, objMarks *gc.ObjMask, sizeClass uintptr, ptrMask *gc.PtrMask) (count int32) {
+	return scanSpanPackedAVX2(mem, bufp, objMarks, sizeClass, ptrMask)
+}
+
+//go:noescape
+func scanSpanPackedAVX2(mem unsafe.Pointer, bufp *uintptr, objMarks *gc.ObjMask, sizeClass uintptr, ptrMask *gc.PtrMask) (count int32)
+
+var avx2ScanPackedReqsMet = cpu.X86.HasAVX2 &&
+	cpu.X86.HasBMI1 &&
+	cpu.X86.HasBMI2 &&
+	cpu.X86.HasPOPCNT
 
 // -- AVX512 --
 

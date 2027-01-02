@@ -1523,15 +1523,11 @@ func scanblock(b0, n0 uintptr, ptrmask *uint8, gcw *gcWork, stk *stackScanState)
 			bits &= bits - 1
 			// Same work as in scanObject; see comments there.
 			p := *(*uintptr)(unsafe.Pointer(b + i))
-			if p != 0 {
+			if p >= minLegalPointer {
 				if stk != nil && p >= stk.stack.lo && p < stk.stack.hi {
 					stk.putPtr(p, false)
 				} else {
-					if !tryDeferToSpanScan(p, gcw) {
-						if obj, span, objIndex := findObject(p, b, i); obj != 0 {
-							greyobject(obj, b, i, span, gcw, objIndex)
-						}
-					}
+					markPtr(p, b, i, gcw)
 				}
 			}
 		}
@@ -1647,11 +1643,7 @@ func scanConservative(b, n uintptr, ptrmask *uint8, gcw *gcWork, state *stackSca
 //go:nowritebarrier
 func shade(b uintptr) {
 	gcw := &getg().m.p.ptr().gcw
-	if !tryDeferToSpanScan(b, gcw) {
-		if obj, span, objIndex := findObject(b, 0, 0); obj != 0 {
-			greyobject(obj, 0, 0, span, gcw, objIndex)
-		}
-	}
+	markPtr(b, 0, 0, gcw)
 }
 
 // obj is the start of an object with mark mbits.
@@ -1781,10 +1773,10 @@ func gcmarknewobject(span *mspan, obj uintptr) {
 
 	// Mark object.
 	objIndex := span.objIndex(obj)
-	span.markBitsForIndex(objIndex).setMarked()
 	if goexperiment.GreenTeaGC && gcUsesSpanInlineMarkBits(span.elemsize) {
-		// No need to scan the new object.
-		span.scannedBitsForIndex(objIndex).setMarked()
+		span.markNewObjectInline(objIndex)
+	} else {
+		span.markBitsForIndex(objIndex).setMarked()
 	}
 
 	// Mark span.

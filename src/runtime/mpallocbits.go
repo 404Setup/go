@@ -133,12 +133,22 @@ func (b *pallocBits) summarize() pallocSum {
 	var start, most, cur uint
 	const notSetYet = ^uint(0) // sentinel for start value
 	start = notSetYet
+	hasPartial := false
 	for i := 0; i < len(b); i++ {
 		x := b[i]
 		if x == 0 {
 			cur += 64
 			continue
 		}
+		if x == ^uint64(0) {
+			if start == notSetYet {
+				start = cur
+			}
+			most = max(most, cur)
+			cur = 0
+			continue
+		}
+		hasPartial = true
 		t := uint(sys.TrailingZeros64(x))
 		l := uint(sys.LeadingZeros64(x))
 
@@ -158,7 +168,7 @@ func (b *pallocBits) summarize() pallocSum {
 	}
 	most = max(most, cur)
 
-	if most >= 64-2 {
+	if most >= 64-2 || !hasPartial {
 		// There is no way an internal run of zeros could beat max.
 		return packPallocSum(start, most, cur)
 	}

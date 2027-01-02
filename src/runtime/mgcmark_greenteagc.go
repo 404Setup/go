@@ -211,20 +211,34 @@ func (s *mspan) moveInlineMarksAndCountAlloc() uint16 {
 	}
 
 	count := 0
+	noscan := s.spanclass.noscan()
 	if s.freeindex >= s.nelems {
 		for w := uintptr(0); w < words; w++ {
 			marks := imbMarks[w]
 			if w == classWord {
 				marks &^= classMask // mask out imb.class
 			}
-			mrkBits := gcMarks[w] | marks
-			gcMarks[w] = mrkBits
-			count += sys.OnesCount64(mrkBits)
+			if marks != 0 {
+				mrkBits := gcMarks[w] | marks
+				gcMarks[w] = mrkBits
+				count += sys.OnesCount64(mrkBits)
+				if noscan {
+					if w == classWord {
+						imbMarks[w] &= classMask
+					} else {
+						imbMarks[w] = 0
+					}
+				}
+			} else if mrkBits := gcMarks[w]; mrkBits != 0 {
+				count += sys.OnesCount64(mrkBits)
+			}
 		}
-		if doubleCheckGreenTea && !s.spanclass.noscan() && imb.marks != imb.scans {
+		if doubleCheckGreenTea && !noscan && imb.marks != imb.scans {
 			throw("marks don't match scans for span with pointer")
 		}
-		imb.init(s.spanclass, true)
+		if !noscan && count != 0 {
+			imb.init(s.spanclass, true)
+		}
 		return uint16(count)
 	}
 
@@ -238,25 +252,48 @@ func (s *mspan) moveInlineMarksAndCountAlloc() uint16 {
 		if w == classWord {
 			marks &^= classMask
 		}
-		mrkBits := gcMarks[w] | marks
-		gcMarks[w] = mrkBits
-		count += sys.OnesCount64(mrkBits)
+		if marks != 0 {
+			mrkBits := gcMarks[w] | marks
+			gcMarks[w] = mrkBits
+			count += sys.OnesCount64(mrkBits)
+			if noscan {
+				if w == classWord {
+					imbMarks[w] &= classMask
+				} else {
+					imbMarks[w] = 0
+				}
+			}
+		} else if mrkBits := gcMarks[w]; mrkBits != 0 {
+			count += sys.OnesCount64(mrkBits)
+		}
 	}
 	if freeWord < words {
 		marks := imbMarks[freeWord]
 		if freeWord == classWord {
 			marks &^= classMask
 		}
-		mrkBits := gcMarks[freeWord] | marks
-		gcMarks[freeWord] = mrkBits
-		count += sys.OnesCount64(mrkBits)
-		z := mrkBits &^ allocs[freeWord]
-		if z != 0 {
-			if goarch.BigEndian {
-				z = sys.Bswap64(z)
+		mrkBits := gcMarks[freeWord]
+		if marks != 0 {
+			mrkBits |= marks
+			gcMarks[freeWord] = mrkBits
+			if noscan {
+				if freeWord == classWord {
+					imbMarks[freeWord] &= classMask
+				} else {
+					imbMarks[freeWord] = 0
+				}
 			}
-			if z>>(obj%64) != 0 {
-				zombie = true
+		}
+		if mrkBits != 0 {
+			count += sys.OnesCount64(mrkBits)
+			z := mrkBits &^ allocs[freeWord]
+			if z != 0 {
+				if goarch.BigEndian {
+					z = sys.Bswap64(z)
+				}
+				if z>>(obj%64) != 0 {
+					zombie = true
+				}
 			}
 		}
 		for w := freeWord + 1; w < words; w++ {
@@ -264,20 +301,34 @@ func (s *mspan) moveInlineMarksAndCountAlloc() uint16 {
 			if w == classWord {
 				marks &^= classMask
 			}
-			mrkBits := gcMarks[w] | marks
-			gcMarks[w] = mrkBits
-			count += sys.OnesCount64(mrkBits)
-			if mrkBits&^allocs[w] != 0 {
-				zombie = true
+			mrkBits := gcMarks[w]
+			if marks != 0 {
+				mrkBits |= marks
+				gcMarks[w] = mrkBits
+				if noscan {
+					if w == classWord {
+						imbMarks[w] &= classMask
+					} else {
+						imbMarks[w] = 0
+					}
+				}
+			}
+			if mrkBits != 0 {
+				count += sys.OnesCount64(mrkBits)
+				if mrkBits&^allocs[w] != 0 {
+					zombie = true
+				}
 			}
 		}
 	}
 
-	if doubleCheckGreenTea && !s.spanclass.noscan() && imb.marks != imb.scans {
+	if doubleCheckGreenTea && !noscan && imb.marks != imb.scans {
 		throw("marks don't match scans for span with pointer")
 	}
 	// Reset the inline mark bits before reporting zombies (reportZombies reads s.gcmarkBits).
-	imb.init(s.spanclass, true /* We know these bits are always dirty now. */)
+	if !noscan && count != 0 {
+		imb.init(s.spanclass, true /* We know these bits are always dirty now. */)
+	}
 	if zombie {
 		s.reportZombies()
 	}
@@ -310,6 +361,19 @@ func (s *mspan) markBitsForBase() markBits {
 		return markBits{&s.inlineMarkBits().marks[0], uint8(1), 0}
 	}
 	return markBits{&s.gcmarkBits.x, uint8(1), 0}
+}
+
+// markNewObjectInline marks a newly allocated object in a span with inline
+// mark bits, setting its scanned bit only when the span contains pointers.
+//
+//go:nosplit
+func (s *mspan) markNewObjectInline(objIndex uintptr) {
+	imb := s.inlineMarkBits()
+	idx, mask := objIndex/8, uint8(1)<<(objIndex%8)
+	atomic.Or8(&imb.marks[idx], mask)
+	if !s.spanclass.noscan() {
+		atomic.Or8(&imb.scans[idx], mask)
+	}
 }
 
 // scannedBitsForIndex returns a markBits representing the scanned bit
@@ -349,7 +413,9 @@ func tryDeferToSpanScan(p uintptr, gcw *gcWork) bool {
 	// Find the object's index from the span class info stored in the inline mark bits.
 	base := alignDown(p, gc.PageSize)
 	q := spanInlineMarkBitsFromBase(base)
-	objIndex := uint16((uint64(p-base) * uint64(gc.SizeClassToDivMagic[q.class.sizeclass()])) >> 32)
+	class := q.class
+	sc := class.sizeclass()
+	objIndex := uint16((uint64(p-base) * uint64(gc.SizeClassToDivMagic[sc])) >> 32)
 
 	// Set mark bit.
 	idx, mask := objIndex/8, uint8(1)<<(objIndex%8)
@@ -359,8 +425,8 @@ func tryDeferToSpanScan(p uintptr, gcw *gcWork) bool {
 	atomic.Or8(&q.marks[idx], mask)
 
 	// Fast-track noscan objects.
-	if q.class.noscan() {
-		gcw.bytesMarked += uint64(gc.SizeClassToSize[q.class.sizeclass()])
+	if class.noscan() {
+		gcw.bytesMarked += uint64(gc.SizeClassToSize[sc])
 		return true
 	}
 
@@ -380,6 +446,69 @@ func tryDeferToSpanScan(p uintptr, gcw *gcWork) bool {
 		}
 	}
 	return true
+}
+
+// markPtr marks the heap object referenced by p using a single heapArena lookup,
+// fast-tracking GreenTea inline-mark spans and falling back to findObject/greyobject
+// without repeating the arena index lookup.
+//
+//go:nowritebarrier
+func markPtr(p, refBase, refOff uintptr, gcw *gcWork) {
+	ha := heapArenaOf(p)
+	if ha == nil {
+		switch GOARCH {
+		case "amd64", "arm64", "loong64", "riscv64":
+			if p == clobberdeadPtr && debug.invalidptr != 0 {
+				badPointer(nil, p, refBase, refOff)
+			}
+		}
+		return
+	}
+	pageNum := (p / pageSize) % pagesPerArena
+	if !useCheckmark && ha.pageUseSpanInlineMarkBits[pageNum/8]&(1<<(pageNum%8)) != 0 {
+		base := alignDown(p, gc.PageSize)
+		q := spanInlineMarkBitsFromBase(base)
+		class := q.class
+		sc := class.sizeclass()
+		objIndex := uint16((uint64(p-base) * uint64(gc.SizeClassToDivMagic[sc])) >> 32)
+		idx, mask := objIndex/8, uint8(1)<<(objIndex%8)
+		if atomic.Load8(&q.marks[idx])&mask != 0 {
+			return
+		}
+		atomic.Or8(&q.marks[idx], mask)
+		if class.noscan() {
+			gcw.bytesMarked += uint64(gc.SizeClassToSize[sc])
+			return
+		}
+		if q.tryAcquire() {
+			if gcw.spanq.put(makeObjPtr(base, objIndex)) {
+				if gcphase == _GCmark {
+					if !work.spanqMask.read(uint32(gcw.id)) {
+						work.spanqMask.set(gcw.id)
+					}
+					gcw.mayNeedWorker = true
+				}
+				gcw.flushedWork = true
+			}
+		}
+		return
+	}
+	s := ha.spans[pageNum]
+	if s == nil {
+		return
+	}
+	if state := s.state.get(); state != mSpanInUse || p < s.base() || p >= s.limit {
+		if state == mSpanManual {
+			return
+		}
+		if debug.invalidptr != 0 {
+			badPointer(s, p, refBase, refOff)
+		}
+		return
+	}
+	objIndex := s.objIndex(p)
+	obj := s.base() + objIndex*s.elemsize
+	greyobject(obj, refBase, refOff, s, gcw, objIndex)
 }
 
 // tryGetSpanFast attempts to get an entire span to scan.
@@ -981,18 +1110,27 @@ func scanSpan(p objptr, gcw *gcWork) {
 		gcw.stats[spanclass.sizeclass()].spanObjsDenseScanned += uint64(objsMarked)
 	}
 
-	// Process all the pointers we just got.
+	// Process all the pointers we just got, prefetching target spans'
+	// inlineMarkBits marks+class cache line (top 64B of each 8KiB page) ahead.
+	const prefetchDist = 8
+	ptrs := gcw.ptrBuf[:nptrs]
+	for i := 0; i < len(ptrs) && i < prefetchDist; i++ {
+		if pf := ptrs[i]; pf >= minLegalPointer {
+			sys.Prefetch(alignDown(pf, gc.PageSize) + gc.PageSize - 64)
+		}
+	}
 	var lastP uintptr
-	for _, p := range gcw.ptrBuf[:nptrs] {
-		if p == lastP {
+	for i, p := range ptrs {
+		if i+prefetchDist < len(ptrs) {
+			if pf := ptrs[i+prefetchDist]; pf >= minLegalPointer {
+				sys.Prefetch(alignDown(pf, gc.PageSize) + gc.PageSize - 64)
+			}
+		}
+		if p < minLegalPointer || p == lastP {
 			continue
 		}
 		lastP = p
-		if !tryDeferToSpanScan(p, gcw) {
-			if obj, span, objIndex := findObject(p, 0, 0); obj != 0 {
-				greyobject(obj, 0, 0, span, gcw, objIndex)
-			}
-		}
+		markPtr(p, 0, 0, gcw)
 	}
 }
 
@@ -1033,6 +1171,7 @@ func spanSetScans(spanBase uintptr, nelems uint16, imb *spanInlineMarkBits, toSc
 
 		// If there's anything left to grey, do it.
 		if toGrey != 0 {
+			objsMarked += sys.OnesCount64(uint64(toGrey))
 			toGrey = bswapIfBigEndian(toGrey)
 			if goarch.PtrSize == 4 {
 				atomic.Or32((*uint32)(unsafe.Pointer(&imbScans[i/goarch.PtrSize])), uint32(toGrey))
@@ -1040,7 +1179,6 @@ func spanSetScans(spanBase uintptr, nelems uint16, imb *spanInlineMarkBits, toSc
 				atomic.Or64((*uint64)(unsafe.Pointer(&imbScans[i/goarch.PtrSize])), uint64(toGrey))
 			}
 		}
-		objsMarked += sys.OnesCount64(uint64(toGrey))
 	}
 	return objsMarked
 }
@@ -1051,14 +1189,17 @@ func scanObjectSmall(spanBase, b, objSize uintptr, gcw *gcWork) {
 	ptrBits := extractHeapBitsSmall(hbits, spanBase, b, objSize)
 	gcw.heapScanWork += int64(sys.Len64(uint64(ptrBits)) * goarch.PtrSize)
 	nptrs := 0
+	var lastLine uintptr
 	for ptrBits != 0 {
 		k := sys.TrailingZeros64(uint64(ptrBits))
 		ptrBits &= ptrBits - 1
 		addr := b + uintptr(k)*goarch.PtrSize
 
-		// Prefetch addr since we're about to use it. This point for prefetching
-		// was chosen empirically.
-		sys.Prefetch(addr)
+		// Prefetch one cache line at a time.
+		if line := addr &^ 63; line != lastLine {
+			lastLine = line
+			sys.Prefetch(addr)
+		}
 
 		// N.B. ptrBuf is always large enough to hold pointers for an entire 1-page span.
 		gcw.ptrBuf[nptrs] = addr
@@ -1073,11 +1214,7 @@ func scanObjectSmall(spanBase, b, objSize uintptr, gcw *gcWork) {
 			continue
 		}
 		lastP = p
-		if !tryDeferToSpanScan(p, gcw) {
-			if obj, span, objIndex := findObject(p, 0, 0); obj != 0 {
-				greyobject(obj, 0, 0, span, gcw, objIndex)
-			}
-		}
+		markPtr(p, 0, 0, gcw)
 	}
 }
 
@@ -1085,8 +1222,9 @@ func scanObjectsSmall(base, objSize uintptr, elems uint16, gcw *gcWork, scans *g
 	nptrs := 0
 	hbitsBase, _ := spanHeapBitsRange(base, gc.PageSize, objSize)
 	hbits := (*byte)(unsafe.Pointer(hbitsBase))
+	var lastLine uintptr
 	for i, bits := range scans {
-		if i*(goarch.PtrSize*8) > int(elems) {
+		if i*(goarch.PtrSize*8) >= int(elems) {
 			break
 		}
 		for bits != 0 {
@@ -1102,9 +1240,11 @@ func scanObjectsSmall(base, objSize uintptr, elems uint16, gcw *gcWork, scans *g
 				ptrBits &= ptrBits - 1
 				addr := b + uintptr(k)*goarch.PtrSize
 
-				// Prefetch addr since we're about to use it. This point for prefetching
-				// was chosen empirically.
-				sys.Prefetch(addr)
+				// Prefetch one cache line at a time.
+				if line := addr &^ 63; line != lastLine {
+					lastLine = line
+					sys.Prefetch(addr)
+				}
 
 				// N.B. ptrBuf is always large enough to hold pointers for an entire 1-page span.
 				gcw.ptrBuf[nptrs] = addr
@@ -1121,11 +1261,7 @@ func scanObjectsSmall(base, objSize uintptr, elems uint16, gcw *gcWork, scans *g
 			continue
 		}
 		lastP = p
-		if !tryDeferToSpanScan(p, gcw) {
-			if obj, span, objIndex := findObject(p, 0, 0); obj != 0 {
-				greyobject(obj, 0, 0, span, gcw, objIndex)
-			}
-		}
+		markPtr(p, 0, 0, gcw)
 	}
 }
 
@@ -1337,11 +1473,7 @@ func scanObject(b uintptr, gcw *gcWork) {
 			// heap. In this case, we know the object was
 			// just allocated and hence will be marked by
 			// allocation itself.
-			if !tryDeferToSpanScan(obj, gcw) {
-				if obj, span, objIndex := findObject(obj, b, addr-b); obj != 0 {
-					greyobject(obj, b, addr-b, span, gcw, objIndex)
-				}
-			}
+			markPtr(obj, b, addr-b, gcw)
 		}
 	}
 	gcw.bytesMarked += uint64(n)

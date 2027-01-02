@@ -26,6 +26,13 @@ func tryDeferToSpanScan(p uintptr, gcw *gcWork) bool {
 	return false
 }
 
+//go:nowritebarrier
+func markPtr(p, refBase, refOff uintptr, gcw *gcWork) {
+	if obj, span, objIndex := findObject(p, refBase, refOff); obj != 0 {
+		greyobject(obj, refBase, refOff, span, gcw, objIndex)
+	}
+}
+
 func (s *mspan) initInlineMarkBits() {
 }
 
@@ -40,6 +47,10 @@ func gcUsesSpanInlineMarkBits(_ uintptr) bool {
 
 func (s *mspan) inlineMarkBits() *spanInlineMarkBits {
 	return nil
+}
+
+func (s *mspan) markNewObjectInline(objIndex uintptr) {
+	throw("unimplemented")
 }
 
 func (s *mspan) scannedBitsForIndex(objIndex uintptr) markBits {

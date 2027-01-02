@@ -127,7 +127,7 @@ func (c *mcentral) cacheSpan() *mspan {
 				// We got ownership of the span, so let's sweep it and use it.
 				s.sweep(true)
 				sweep.active.end(sl)
-				goto havespan
+				goto havespanReady
 			}
 			// We failed to get ownership of the span, which means it's being or
 			// has been swept by an asynchronous sweeper that just couldn't remove it
@@ -149,7 +149,7 @@ func (c *mcentral) cacheSpan() *mspan {
 				// Check if there's any free space.
 				if s.allocCount != s.nelems {
 					sweep.active.end(sl)
-					goto havespan
+					goto havespanReady
 				}
 				// Add it to the swept list, because sweeping didn't give us any free space.
 				c.fullSwept(sg).push(s.mspan)
@@ -170,9 +170,30 @@ func (c *mcentral) cacheSpan() *mspan {
 	if s == nil {
 		return nil
 	}
+	goto havespanReady
 
 	// At this point s is a span that should have free slots.
 havespan:
+	if !traceDone {
+		trace := traceAcquire()
+		if trace.ok() {
+			trace.GCSweepDone()
+			traceRelease(trace)
+		}
+		traceDone = true
+	}
+	{
+		freeByteBase := s.freeindex &^ (64 - 1)
+		whichByte := freeByteBase / 8
+		// Init alloc bits cache.
+		s.refillAllocCache(whichByte)
+
+		// Adjust the allocCache so that s.freeindex corresponds to the low bit in
+		// s.allocCache.
+		s.allocCache >>= s.freeindex % 64
+	}
+
+havespanReady:
 	if !traceDone {
 		trace := traceAcquire()
 		if trace.ok() {
@@ -184,14 +205,6 @@ havespan:
 	if n == 0 || s.freeindex == s.nelems || s.allocCount == s.nelems {
 		throw("span has no free objects")
 	}
-	freeByteBase := s.freeindex &^ (64 - 1)
-	whichByte := freeByteBase / 8
-	// Init alloc bits cache.
-	s.refillAllocCache(whichByte)
-
-	// Adjust the allocCache so that s.freeindex corresponds to the low bit in
-	// s.allocCache.
-	s.allocCache >>= s.freeindex % 64
 
 	return s
 }

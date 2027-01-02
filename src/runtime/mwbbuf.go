@@ -24,7 +24,9 @@ package runtime
 
 import (
 	"internal/goarch"
+	"internal/goexperiment"
 	"internal/runtime/atomic"
+	"internal/runtime/sys"
 	"unsafe"
 )
 
@@ -230,8 +232,21 @@ func wbBufFlush1(pp *p) {
 	// un-shaded stacks and flush after each stack scan.
 	gcw := &pp.gcw
 	pos := 0
+	const prefetchDist = 8
+	if goexperiment.GreenTeaGC {
+		for i := 0; i < len(ptrs) && i < prefetchDist; i++ {
+			if pf := ptrs[i]; pf >= minLegalPointer {
+				sys.Prefetch(alignDown(pf, pageSize) + pageSize - 64)
+			}
+		}
+	}
 	var lastPtr uintptr
-	for _, ptr := range ptrs {
+	for i, ptr := range ptrs {
+		if goexperiment.GreenTeaGC && i+prefetchDist < len(ptrs) {
+			if pf := ptrs[i+prefetchDist]; pf >= minLegalPointer {
+				sys.Prefetch(alignDown(pf, pageSize) + pageSize - 64)
+			}
+		}
 		if ptr < minLegalPointer || ptr == lastPtr {
 			// nil pointers and consecutive duplicate pointers are very
 			// common, especially for the "old" values or repeated stores.
@@ -246,8 +261,6 @@ func wbBufFlush1(pp *p) {
 		if obj == 0 {
 			continue
 		}
-		// TODO: Consider making two passes where the first
-		// just prefetches the mark bits.
 		mbits := span.markBitsForIndex(objIndex)
 		if mbits.isMarked() {
 			continue

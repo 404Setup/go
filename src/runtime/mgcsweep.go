@@ -265,7 +265,7 @@ func finishsweep_m() {
 	//   work. A concurrent gcStart call could finish all of the initial work
 	//   before prepareForSweep adds more, and thus gcStart doesn't see it
 	//   until after taking work.startSema.
-	for sweepone() != ^uintptr(0) {
+	for !sweepBatch(maxSweepBatch) {
 	}
 
 	// Make sure there aren't any outstanding sweepers left.
@@ -325,12 +325,8 @@ func bgsweep(c chan int) {
 		// time, helping to sweep can reduce allocation latencies by getting ahead of
 		// the proportional sweeper and having spans ready to go for allocation.
 		const sweepBatchSize = 10
-		nSwept := 0
-		for sweepone() != ^uintptr(0) {
-			nSwept++
-			if nSwept%sweepBatchSize == 0 {
-				goschedIfBusy()
-			}
+		for !sweepBatch(sweepBatchSize) {
+			goschedIfBusy()
 		}
 		for freeSomeWbufs(true) {
 			// N.B. freeSomeWbufs is already batched internally.
@@ -383,6 +379,44 @@ func (l *sweepLocker) tryAcquire(s *mspan) (sweepLocked, bool) {
 	return sweepLocked{s}, true
 }
 
+const maxSweepBatch = 16
+
+// sweepBatch sweeps up to maxSpans unswept heap spans under a single
+// activeSweep registration and batches freeing of empty spans back to mheap_.
+// It returns true if there was nothing left to sweep.
+func sweepBatch(maxSpans int) (done bool) {
+	gp := getg()
+	gp.m.locks++
+
+	sl := sweep.active.begin()
+	if !sl.valid {
+		gp.m.locks--
+		return true
+	}
+	if maxSpans > maxSweepBatch {
+		maxSpans = maxSweepBatch
+	}
+	var buf [maxSweepBatch]*mspan
+	var drained bool
+	for {
+		n := mheap_.nextSpansForSweep(buf[:maxSpans])
+		if n == 0 {
+			drained = sweep.active.markDrained()
+			done = true
+			break
+		}
+		if _, swept := sl.sweepSpans(buf[:n]); swept > 0 {
+			break
+		}
+	}
+	sweep.active.end(sl)
+	if drained {
+		sweepDrained()
+	}
+	gp.m.locks--
+	return done
+}
+
 // sweepone sweeps some unswept heap span and returns the number of pages returned
 // to the heap, or ^uintptr(0) if there was nothing to sweep.
 func sweepone() uintptr {
@@ -423,6 +457,46 @@ func (l *sweepLocker) sweepone() (npages uintptr, drained bool) {
 			return npages, false
 		}
 	}
+}
+
+// sweepSpans sweeps a batch of spans just taken off an unswept span set
+// (len(spans) <= maxSweepBatch), batching mheap_.freeSpans and reclaimCredit
+// updates across the batch.
+//
+// The caller must be non-preemptible.
+func (l *sweepLocker) sweepSpans(spans []*mspan) (npages uintptr, swept int) {
+	var toFree [maxSweepBatch]*mspan
+	nToFree := 0
+	for _, s := range spans {
+		if state := s.state.get(); state != mSpanInUse {
+			if !(s.sweepgen == l.sweepGen || s.sweepgen == l.sweepGen+3) {
+				print("runtime: bad span s.state=", state, " s.sweepgen=", s.sweepgen, " sweepgen=", l.sweepGen, "\n")
+				throw("non in-use span in unswept list")
+			}
+			continue
+		}
+		ss, ok := l.tryAcquire(s)
+		if !ok {
+			continue
+		}
+		swept++
+		spages := ss.npages
+		freed, needHeapFree := ss.sweep1(false, true)
+		if freed {
+			npages += spages
+		}
+		if needHeapFree {
+			toFree[nToFree] = s
+			nToFree++
+		}
+	}
+	if nToFree > 0 {
+		mheap_.freeSpans(toFree[:nToFree])
+	}
+	if npages > 0 {
+		mheap_.reclaimCredit.Add(npages)
+	}
+	return npages, swept
 }
 
 // sweepSpan sweeps s, which the caller must have just taken off an
@@ -560,6 +634,15 @@ func (s *mspan) ensureSwept() {
 // If preserve=true, don't return it to heap nor relink in mcentral lists;
 // caller takes care of it.
 func (sl *sweepLocked) sweep(preserve bool) bool {
+	freed, _ := sl.sweep1(preserve, false)
+	return freed
+}
+
+// sweep1 is the implementation of sweep. If deferFree is true and the span
+// should be returned to mheap_, sweep1 skips calling mheap_.freeSpan and
+// returns needHeapFree=true so the caller can batch-free multiple spans under
+// a single mheap_.lock acquisition.
+func (sl *sweepLocked) sweep1(preserve, deferFree bool) (freed, needHeapFree bool) {
 	// It's critical that we enter this function with preemption disabled,
 	// GC must not start while we are in the middle of this function.
 	gp := getg()
@@ -739,10 +822,19 @@ func (sl *sweepLocked) sweep(preserve bool) bool {
 		getg().m.p.ptr().trace.reclaimed += uintptr(nfreed) * s.elemsize
 	}
 
+	// Determine if this span will be immediately returned to mheap_.
+	// If so, we don't need to allocate fresh gcmarkBits for a next GC cycle
+	// since the span is freed before the current sweep generation can end.
+	willFree := !preserve && !s.isUserArenaChunk && ((spc.sizeclass() != 0 && nalloc == 0) || (spc.sizeclass() == 0 && nfreed != 0 && debug.efence == 0))
+
 	// gcmarkBits becomes the allocBits.
 	// get a fresh cleared gcmarkBits in preparation for next GC
 	s.allocBits = s.gcmarkBits
-	s.gcmarkBits = newMarkBits(uintptr(s.nelems))
+	if willFree {
+		s.gcmarkBits = nil
+	} else {
+		s.gcmarkBits = newMarkBits(uintptr(s.nelems))
+	}
 
 	// refresh pinnerBits if they exists
 	if s.pinnerBits != nil {
@@ -787,7 +879,7 @@ func (sl *sweepLocked) sweep(preserve bool) bool {
 			// freed yet. It's not ready to be reused. Put it back on the
 			// full swept list for the next cycle.
 			mheap_.central[spc].mcentral.fullSwept(sweepgen).push(s)
-			return false
+			return false, false
 		}
 
 		// It's only at this point that the sweeper doesn't actually need to look
@@ -808,7 +900,7 @@ func (sl *sweepLocked) sweep(preserve bool) bool {
 			mheap_.userArena.readyList.insert(s)
 			unlock(&mheap_.lock)
 		})
-		return false
+		return false, false
 	}
 
 	if spc.sizeclass() != 0 {
@@ -834,8 +926,11 @@ func (sl *sweepLocked) sweep(preserve bool) bool {
 			// set, check its sweepgen, and ignore it.
 			if nalloc == 0 {
 				// Free totally free span directly back to the heap.
+				if deferFree {
+					return true, true
+				}
 				mheap_.freeSpan(s)
-				return true
+				return true, false
 			}
 			// Return span back to the right mcentral list.
 			if nalloc == s.nelems {
@@ -879,16 +974,19 @@ func (sl *sweepLocked) sweep(preserve bool) bool {
 			if debug.efence > 0 {
 				s.limit = 0 // prevent mlookup from finding this span
 				sysFault(unsafe.Pointer(s.base()), size)
-			} else {
-				mheap_.freeSpan(s)
+				return true, false
 			}
-			return true
+			if deferFree {
+				return true, true
+			}
+			mheap_.freeSpan(s)
+			return true, false
 		}
 
 		// Add a large span directly onto the full+swept list.
 		mheap_.central[spc].mcentral.fullSwept(sweepgen).push(s)
 	}
-	return false
+	return false, false
 }
 
 // reportZombies reports any marked but free objects in s and throws.
@@ -989,9 +1087,7 @@ func sweepDebt(pagesTarget int64, sweptBasis uint64) (repace bool) {
 			mheap_.sweepPagesPerByte = 0
 			break
 		}
-		for _, s := range buf[:n] {
-			sl.sweepSpan(s)
-		}
+		sl.sweepSpans(buf[:n])
 		if mheap_.pagesSweptBasis.Load() != sweptBasis {
 			repace = true
 			break

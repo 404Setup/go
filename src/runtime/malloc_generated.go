@@ -55,13 +55,14 @@ func mallocgcSmallScanNoHeaderSC1(size uintptr, typ *_type, needzero bool) unsaf
 	{
 
 		var nextFreeFastResult gclinkptr
-		if span.allocCache != 0 {
-			theBit := sys.TrailingZeros64(span.allocCache)
+		if aCache := span.allocCache; aCache != 0 {
+			theBit := sys.TrailingZeros64(aCache)
 			result := span.freeindex + uint16(theBit)
-			if result < span.nelems {
+			nelems := span.nelems
+			if result < nelems {
 				freeidx := result + 1
-				if !(freeidx%64 == 0 && freeidx != span.nelems) {
-					span.allocCache >>= uint(theBit + 1)
+				if !(freeidx%64 == 0 && freeidx != nelems) {
+					span.allocCache = (aCache >> 1) >> (uint(theBit) & 63)
 					span.freeindex = freeidx
 					span.allocCount++
 					nextFreeFastResult = gclinkptr(uintptr(result)*elemsize + span.base())
@@ -140,20 +141,25 @@ func mallocgcSmallScanNoHeaderSC1(size uintptr, typ *_type, needzero bool) unsaf
 		i := o / ptrBits
 		j := o % ptrBits
 		var bits uintptr = elemsize / goarch.PtrSize
+		if goarch.PtrSize == 8 && !goarch.BigEndian && bits == 8 {
 
-		var bitsIsPowerOfTwo = bits&(bits-1) == 0
-		if bits > ptrBits || (!bitsIsPowerOfTwo && j+bits > ptrBits) {
-
-			bits0 := ptrBits - j
-			bits1 := bits - bits0
-			dst0 := (*uintptr)(add(dst, (i+0)*goarch.PtrSize))
-			dst1 := (*uintptr)(add(dst, (i+1)*goarch.PtrSize))
-			*dst0 = (*dst0)&(^uintptr(0)>>bits0) | (src << j)
-			*dst1 = (*dst1)&^((1<<bits1)-1) | (src >> bits0)
+			*(*uint8)(add(dst, o>>3)) = uint8(src)
 		} else {
 
-			dst := (*uintptr)(add(dst, i*goarch.PtrSize))
-			*dst = (*dst)&^(((1<<(min(bits, ptrBits)))-1)<<j) | (src << j)
+			var bitsIsPowerOfTwo = bits&(bits-1) == 0
+			if bits > ptrBits || (!bitsIsPowerOfTwo && j+bits > ptrBits) {
+
+				bits0 := ptrBits - j
+				bits1 := bits - bits0
+				dst0 := (*uintptr)(add(dst, (i+0)*goarch.PtrSize))
+				dst1 := (*uintptr)(add(dst, (i+1)*goarch.PtrSize))
+				*dst0 = (*dst0)&(^uintptr(0)>>bits0) | (src << j)
+				*dst1 = (*dst1)&^((1<<bits1)-1) | (src >> bits0)
+			} else {
+
+				dst := (*uintptr)(add(dst, i*goarch.PtrSize))
+				*dst = (*dst)&^(((1<<(min(bits, ptrBits)))-1)<<j) | (src << j)
+			}
 		}
 
 		const doubleCheck = false
@@ -231,13 +237,14 @@ func mallocgcSmallScanNoHeaderSC2(size uintptr, typ *_type, needzero bool) unsaf
 	{
 
 		var nextFreeFastResult gclinkptr
-		if span.allocCache != 0 {
-			theBit := sys.TrailingZeros64(span.allocCache)
+		if aCache := span.allocCache; aCache != 0 {
+			theBit := sys.TrailingZeros64(aCache)
 			result := span.freeindex + uint16(theBit)
-			if result < span.nelems {
+			nelems := span.nelems
+			if result < nelems {
 				freeidx := result + 1
-				if !(freeidx%64 == 0 && freeidx != span.nelems) {
-					span.allocCache >>= uint(theBit + 1)
+				if !(freeidx%64 == 0 && freeidx != nelems) {
+					span.allocCache = (aCache >> 1) >> (uint(theBit) & 63)
 					span.freeindex = freeidx
 					span.allocCount++
 					nextFreeFastResult = gclinkptr(uintptr(result)*elemsize + span.base())
@@ -316,20 +323,25 @@ func mallocgcSmallScanNoHeaderSC2(size uintptr, typ *_type, needzero bool) unsaf
 		i := o / ptrBits
 		j := o % ptrBits
 		var bits uintptr = elemsize / goarch.PtrSize
+		if goarch.PtrSize == 8 && !goarch.BigEndian && bits == 8 {
 
-		var bitsIsPowerOfTwo = bits&(bits-1) == 0
-		if bits > ptrBits || (!bitsIsPowerOfTwo && j+bits > ptrBits) {
-
-			bits0 := ptrBits - j
-			bits1 := bits - bits0
-			dst0 := (*uintptr)(add(dst, (i+0)*goarch.PtrSize))
-			dst1 := (*uintptr)(add(dst, (i+1)*goarch.PtrSize))
-			*dst0 = (*dst0)&(^uintptr(0)>>bits0) | (src << j)
-			*dst1 = (*dst1)&^((1<<bits1)-1) | (src >> bits0)
+			*(*uint8)(add(dst, o>>3)) = uint8(src)
 		} else {
 
-			dst := (*uintptr)(add(dst, i*goarch.PtrSize))
-			*dst = (*dst)&^(((1<<(min(bits, ptrBits)))-1)<<j) | (src << j)
+			var bitsIsPowerOfTwo = bits&(bits-1) == 0
+			if bits > ptrBits || (!bitsIsPowerOfTwo && j+bits > ptrBits) {
+
+				bits0 := ptrBits - j
+				bits1 := bits - bits0
+				dst0 := (*uintptr)(add(dst, (i+0)*goarch.PtrSize))
+				dst1 := (*uintptr)(add(dst, (i+1)*goarch.PtrSize))
+				*dst0 = (*dst0)&(^uintptr(0)>>bits0) | (src << j)
+				*dst1 = (*dst1)&^((1<<bits1)-1) | (src >> bits0)
+			} else {
+
+				dst := (*uintptr)(add(dst, i*goarch.PtrSize))
+				*dst = (*dst)&^(((1<<(min(bits, ptrBits)))-1)<<j) | (src << j)
+			}
 		}
 
 		const doubleCheck = false
@@ -407,13 +419,14 @@ func mallocgcSmallScanNoHeaderSC3(size uintptr, typ *_type, needzero bool) unsaf
 	{
 
 		var nextFreeFastResult gclinkptr
-		if span.allocCache != 0 {
-			theBit := sys.TrailingZeros64(span.allocCache)
+		if aCache := span.allocCache; aCache != 0 {
+			theBit := sys.TrailingZeros64(aCache)
 			result := span.freeindex + uint16(theBit)
-			if result < span.nelems {
+			nelems := span.nelems
+			if result < nelems {
 				freeidx := result + 1
-				if !(freeidx%64 == 0 && freeidx != span.nelems) {
-					span.allocCache >>= uint(theBit + 1)
+				if !(freeidx%64 == 0 && freeidx != nelems) {
+					span.allocCache = (aCache >> 1) >> (uint(theBit) & 63)
 					span.freeindex = freeidx
 					span.allocCount++
 					nextFreeFastResult = gclinkptr(uintptr(result)*elemsize + span.base())
@@ -492,20 +505,25 @@ func mallocgcSmallScanNoHeaderSC3(size uintptr, typ *_type, needzero bool) unsaf
 		i := o / ptrBits
 		j := o % ptrBits
 		var bits uintptr = elemsize / goarch.PtrSize
+		if goarch.PtrSize == 8 && !goarch.BigEndian && bits == 8 {
 
-		var bitsIsPowerOfTwo = bits&(bits-1) == 0
-		if bits > ptrBits || (!bitsIsPowerOfTwo && j+bits > ptrBits) {
-
-			bits0 := ptrBits - j
-			bits1 := bits - bits0
-			dst0 := (*uintptr)(add(dst, (i+0)*goarch.PtrSize))
-			dst1 := (*uintptr)(add(dst, (i+1)*goarch.PtrSize))
-			*dst0 = (*dst0)&(^uintptr(0)>>bits0) | (src << j)
-			*dst1 = (*dst1)&^((1<<bits1)-1) | (src >> bits0)
+			*(*uint8)(add(dst, o>>3)) = uint8(src)
 		} else {
 
-			dst := (*uintptr)(add(dst, i*goarch.PtrSize))
-			*dst = (*dst)&^(((1<<(min(bits, ptrBits)))-1)<<j) | (src << j)
+			var bitsIsPowerOfTwo = bits&(bits-1) == 0
+			if bits > ptrBits || (!bitsIsPowerOfTwo && j+bits > ptrBits) {
+
+				bits0 := ptrBits - j
+				bits1 := bits - bits0
+				dst0 := (*uintptr)(add(dst, (i+0)*goarch.PtrSize))
+				dst1 := (*uintptr)(add(dst, (i+1)*goarch.PtrSize))
+				*dst0 = (*dst0)&(^uintptr(0)>>bits0) | (src << j)
+				*dst1 = (*dst1)&^((1<<bits1)-1) | (src >> bits0)
+			} else {
+
+				dst := (*uintptr)(add(dst, i*goarch.PtrSize))
+				*dst = (*dst)&^(((1<<(min(bits, ptrBits)))-1)<<j) | (src << j)
+			}
 		}
 
 		const doubleCheck = false
@@ -583,13 +601,14 @@ func mallocgcSmallScanNoHeaderSC4(size uintptr, typ *_type, needzero bool) unsaf
 	{
 
 		var nextFreeFastResult gclinkptr
-		if span.allocCache != 0 {
-			theBit := sys.TrailingZeros64(span.allocCache)
+		if aCache := span.allocCache; aCache != 0 {
+			theBit := sys.TrailingZeros64(aCache)
 			result := span.freeindex + uint16(theBit)
-			if result < span.nelems {
+			nelems := span.nelems
+			if result < nelems {
 				freeidx := result + 1
-				if !(freeidx%64 == 0 && freeidx != span.nelems) {
-					span.allocCache >>= uint(theBit + 1)
+				if !(freeidx%64 == 0 && freeidx != nelems) {
+					span.allocCache = (aCache >> 1) >> (uint(theBit) & 63)
 					span.freeindex = freeidx
 					span.allocCount++
 					nextFreeFastResult = gclinkptr(uintptr(result)*elemsize + span.base())
@@ -668,20 +687,25 @@ func mallocgcSmallScanNoHeaderSC4(size uintptr, typ *_type, needzero bool) unsaf
 		i := o / ptrBits
 		j := o % ptrBits
 		var bits uintptr = elemsize / goarch.PtrSize
+		if goarch.PtrSize == 8 && !goarch.BigEndian && bits == 8 {
 
-		var bitsIsPowerOfTwo = bits&(bits-1) == 0
-		if bits > ptrBits || (!bitsIsPowerOfTwo && j+bits > ptrBits) {
-
-			bits0 := ptrBits - j
-			bits1 := bits - bits0
-			dst0 := (*uintptr)(add(dst, (i+0)*goarch.PtrSize))
-			dst1 := (*uintptr)(add(dst, (i+1)*goarch.PtrSize))
-			*dst0 = (*dst0)&(^uintptr(0)>>bits0) | (src << j)
-			*dst1 = (*dst1)&^((1<<bits1)-1) | (src >> bits0)
+			*(*uint8)(add(dst, o>>3)) = uint8(src)
 		} else {
 
-			dst := (*uintptr)(add(dst, i*goarch.PtrSize))
-			*dst = (*dst)&^(((1<<(min(bits, ptrBits)))-1)<<j) | (src << j)
+			var bitsIsPowerOfTwo = bits&(bits-1) == 0
+			if bits > ptrBits || (!bitsIsPowerOfTwo && j+bits > ptrBits) {
+
+				bits0 := ptrBits - j
+				bits1 := bits - bits0
+				dst0 := (*uintptr)(add(dst, (i+0)*goarch.PtrSize))
+				dst1 := (*uintptr)(add(dst, (i+1)*goarch.PtrSize))
+				*dst0 = (*dst0)&(^uintptr(0)>>bits0) | (src << j)
+				*dst1 = (*dst1)&^((1<<bits1)-1) | (src >> bits0)
+			} else {
+
+				dst := (*uintptr)(add(dst, i*goarch.PtrSize))
+				*dst = (*dst)&^(((1<<(min(bits, ptrBits)))-1)<<j) | (src << j)
+			}
 		}
 
 		const doubleCheck = false
@@ -759,13 +783,14 @@ func mallocgcSmallScanNoHeaderSC5(size uintptr, typ *_type, needzero bool) unsaf
 	{
 
 		var nextFreeFastResult gclinkptr
-		if span.allocCache != 0 {
-			theBit := sys.TrailingZeros64(span.allocCache)
+		if aCache := span.allocCache; aCache != 0 {
+			theBit := sys.TrailingZeros64(aCache)
 			result := span.freeindex + uint16(theBit)
-			if result < span.nelems {
+			nelems := span.nelems
+			if result < nelems {
 				freeidx := result + 1
-				if !(freeidx%64 == 0 && freeidx != span.nelems) {
-					span.allocCache >>= uint(theBit + 1)
+				if !(freeidx%64 == 0 && freeidx != nelems) {
+					span.allocCache = (aCache >> 1) >> (uint(theBit) & 63)
 					span.freeindex = freeidx
 					span.allocCount++
 					nextFreeFastResult = gclinkptr(uintptr(result)*elemsize + span.base())
@@ -844,20 +869,25 @@ func mallocgcSmallScanNoHeaderSC5(size uintptr, typ *_type, needzero bool) unsaf
 		i := o / ptrBits
 		j := o % ptrBits
 		var bits uintptr = elemsize / goarch.PtrSize
+		if goarch.PtrSize == 8 && !goarch.BigEndian && bits == 8 {
 
-		var bitsIsPowerOfTwo = bits&(bits-1) == 0
-		if bits > ptrBits || (!bitsIsPowerOfTwo && j+bits > ptrBits) {
-
-			bits0 := ptrBits - j
-			bits1 := bits - bits0
-			dst0 := (*uintptr)(add(dst, (i+0)*goarch.PtrSize))
-			dst1 := (*uintptr)(add(dst, (i+1)*goarch.PtrSize))
-			*dst0 = (*dst0)&(^uintptr(0)>>bits0) | (src << j)
-			*dst1 = (*dst1)&^((1<<bits1)-1) | (src >> bits0)
+			*(*uint8)(add(dst, o>>3)) = uint8(src)
 		} else {
 
-			dst := (*uintptr)(add(dst, i*goarch.PtrSize))
-			*dst = (*dst)&^(((1<<(min(bits, ptrBits)))-1)<<j) | (src << j)
+			var bitsIsPowerOfTwo = bits&(bits-1) == 0
+			if bits > ptrBits || (!bitsIsPowerOfTwo && j+bits > ptrBits) {
+
+				bits0 := ptrBits - j
+				bits1 := bits - bits0
+				dst0 := (*uintptr)(add(dst, (i+0)*goarch.PtrSize))
+				dst1 := (*uintptr)(add(dst, (i+1)*goarch.PtrSize))
+				*dst0 = (*dst0)&(^uintptr(0)>>bits0) | (src << j)
+				*dst1 = (*dst1)&^((1<<bits1)-1) | (src >> bits0)
+			} else {
+
+				dst := (*uintptr)(add(dst, i*goarch.PtrSize))
+				*dst = (*dst)&^(((1<<(min(bits, ptrBits)))-1)<<j) | (src << j)
+			}
 		}
 
 		const doubleCheck = false
@@ -935,13 +965,14 @@ func mallocgcSmallScanNoHeaderSC6(size uintptr, typ *_type, needzero bool) unsaf
 	{
 
 		var nextFreeFastResult gclinkptr
-		if span.allocCache != 0 {
-			theBit := sys.TrailingZeros64(span.allocCache)
+		if aCache := span.allocCache; aCache != 0 {
+			theBit := sys.TrailingZeros64(aCache)
 			result := span.freeindex + uint16(theBit)
-			if result < span.nelems {
+			nelems := span.nelems
+			if result < nelems {
 				freeidx := result + 1
-				if !(freeidx%64 == 0 && freeidx != span.nelems) {
-					span.allocCache >>= uint(theBit + 1)
+				if !(freeidx%64 == 0 && freeidx != nelems) {
+					span.allocCache = (aCache >> 1) >> (uint(theBit) & 63)
 					span.freeindex = freeidx
 					span.allocCount++
 					nextFreeFastResult = gclinkptr(uintptr(result)*elemsize + span.base())
@@ -1020,20 +1051,25 @@ func mallocgcSmallScanNoHeaderSC6(size uintptr, typ *_type, needzero bool) unsaf
 		i := o / ptrBits
 		j := o % ptrBits
 		var bits uintptr = elemsize / goarch.PtrSize
+		if goarch.PtrSize == 8 && !goarch.BigEndian && bits == 8 {
 
-		var bitsIsPowerOfTwo = bits&(bits-1) == 0
-		if bits > ptrBits || (!bitsIsPowerOfTwo && j+bits > ptrBits) {
-
-			bits0 := ptrBits - j
-			bits1 := bits - bits0
-			dst0 := (*uintptr)(add(dst, (i+0)*goarch.PtrSize))
-			dst1 := (*uintptr)(add(dst, (i+1)*goarch.PtrSize))
-			*dst0 = (*dst0)&(^uintptr(0)>>bits0) | (src << j)
-			*dst1 = (*dst1)&^((1<<bits1)-1) | (src >> bits0)
+			*(*uint8)(add(dst, o>>3)) = uint8(src)
 		} else {
 
-			dst := (*uintptr)(add(dst, i*goarch.PtrSize))
-			*dst = (*dst)&^(((1<<(min(bits, ptrBits)))-1)<<j) | (src << j)
+			var bitsIsPowerOfTwo = bits&(bits-1) == 0
+			if bits > ptrBits || (!bitsIsPowerOfTwo && j+bits > ptrBits) {
+
+				bits0 := ptrBits - j
+				bits1 := bits - bits0
+				dst0 := (*uintptr)(add(dst, (i+0)*goarch.PtrSize))
+				dst1 := (*uintptr)(add(dst, (i+1)*goarch.PtrSize))
+				*dst0 = (*dst0)&(^uintptr(0)>>bits0) | (src << j)
+				*dst1 = (*dst1)&^((1<<bits1)-1) | (src >> bits0)
+			} else {
+
+				dst := (*uintptr)(add(dst, i*goarch.PtrSize))
+				*dst = (*dst)&^(((1<<(min(bits, ptrBits)))-1)<<j) | (src << j)
+			}
 		}
 
 		const doubleCheck = false
@@ -1111,13 +1147,14 @@ func mallocgcSmallScanNoHeaderSC7(size uintptr, typ *_type, needzero bool) unsaf
 	{
 
 		var nextFreeFastResult gclinkptr
-		if span.allocCache != 0 {
-			theBit := sys.TrailingZeros64(span.allocCache)
+		if aCache := span.allocCache; aCache != 0 {
+			theBit := sys.TrailingZeros64(aCache)
 			result := span.freeindex + uint16(theBit)
-			if result < span.nelems {
+			nelems := span.nelems
+			if result < nelems {
 				freeidx := result + 1
-				if !(freeidx%64 == 0 && freeidx != span.nelems) {
-					span.allocCache >>= uint(theBit + 1)
+				if !(freeidx%64 == 0 && freeidx != nelems) {
+					span.allocCache = (aCache >> 1) >> (uint(theBit) & 63)
 					span.freeindex = freeidx
 					span.allocCount++
 					nextFreeFastResult = gclinkptr(uintptr(result)*elemsize + span.base())
@@ -1196,20 +1233,25 @@ func mallocgcSmallScanNoHeaderSC7(size uintptr, typ *_type, needzero bool) unsaf
 		i := o / ptrBits
 		j := o % ptrBits
 		var bits uintptr = elemsize / goarch.PtrSize
+		if goarch.PtrSize == 8 && !goarch.BigEndian && bits == 8 {
 
-		var bitsIsPowerOfTwo = bits&(bits-1) == 0
-		if bits > ptrBits || (!bitsIsPowerOfTwo && j+bits > ptrBits) {
-
-			bits0 := ptrBits - j
-			bits1 := bits - bits0
-			dst0 := (*uintptr)(add(dst, (i+0)*goarch.PtrSize))
-			dst1 := (*uintptr)(add(dst, (i+1)*goarch.PtrSize))
-			*dst0 = (*dst0)&(^uintptr(0)>>bits0) | (src << j)
-			*dst1 = (*dst1)&^((1<<bits1)-1) | (src >> bits0)
+			*(*uint8)(add(dst, o>>3)) = uint8(src)
 		} else {
 
-			dst := (*uintptr)(add(dst, i*goarch.PtrSize))
-			*dst = (*dst)&^(((1<<(min(bits, ptrBits)))-1)<<j) | (src << j)
+			var bitsIsPowerOfTwo = bits&(bits-1) == 0
+			if bits > ptrBits || (!bitsIsPowerOfTwo && j+bits > ptrBits) {
+
+				bits0 := ptrBits - j
+				bits1 := bits - bits0
+				dst0 := (*uintptr)(add(dst, (i+0)*goarch.PtrSize))
+				dst1 := (*uintptr)(add(dst, (i+1)*goarch.PtrSize))
+				*dst0 = (*dst0)&(^uintptr(0)>>bits0) | (src << j)
+				*dst1 = (*dst1)&^((1<<bits1)-1) | (src >> bits0)
+			} else {
+
+				dst := (*uintptr)(add(dst, i*goarch.PtrSize))
+				*dst = (*dst)&^(((1<<(min(bits, ptrBits)))-1)<<j) | (src << j)
+			}
 		}
 
 		const doubleCheck = false
@@ -1302,13 +1344,13 @@ func mallocgcTinySC2(size uintptr, typ *_type, needzero bool) unsafe.Pointer {
 	const nbytes = 8192
 	const nelems = uint16((nbytes - unsafe.Sizeof(spanInlineMarkBits{})) / 16)
 	var nextFreeFastResult gclinkptr
-	if span.allocCache != 0 {
-		theBit := sys.TrailingZeros64(span.allocCache)
+	if aCache := span.allocCache; aCache != 0 {
+		theBit := sys.TrailingZeros64(aCache)
 		result := span.freeindex + uint16(theBit)
 		if result < nelems {
 			freeidx := result + 1
 			if !(freeidx%64 == 0 && freeidx != nelems) {
-				span.allocCache >>= uint(theBit + 1)
+				span.allocCache = (aCache >> 1) >> (uint(theBit) & 63)
 				span.freeindex = freeidx
 				span.allocCount++
 				nextFreeFastResult = gclinkptr(uintptr(result)*16 + span.base())
@@ -1404,13 +1446,14 @@ func mallocgcSmallNoScanSC2(size uintptr, typ *_type, needzero bool) unsafe.Poin
 	{
 
 		var nextFreeFastResult gclinkptr
-		if span.allocCache != 0 {
-			theBit := sys.TrailingZeros64(span.allocCache)
+		if aCache := span.allocCache; aCache != 0 {
+			theBit := sys.TrailingZeros64(aCache)
 			result := span.freeindex + uint16(theBit)
-			if result < span.nelems {
+			nelems := span.nelems
+			if result < nelems {
 				freeidx := result + 1
-				if !(freeidx%64 == 0 && freeidx != span.nelems) {
-					span.allocCache >>= uint(theBit + 1)
+				if !(freeidx%64 == 0 && freeidx != nelems) {
+					span.allocCache = (aCache >> 1) >> (uint(theBit) & 63)
 					span.freeindex = freeidx
 					span.allocCount++
 					nextFreeFastResult = gclinkptr(uintptr(result)*elemsize + span.base())
@@ -1526,13 +1569,14 @@ func mallocgcSmallNoScanSC3(size uintptr, typ *_type, needzero bool) unsafe.Poin
 	{
 
 		var nextFreeFastResult gclinkptr
-		if span.allocCache != 0 {
-			theBit := sys.TrailingZeros64(span.allocCache)
+		if aCache := span.allocCache; aCache != 0 {
+			theBit := sys.TrailingZeros64(aCache)
 			result := span.freeindex + uint16(theBit)
-			if result < span.nelems {
+			nelems := span.nelems
+			if result < nelems {
 				freeidx := result + 1
-				if !(freeidx%64 == 0 && freeidx != span.nelems) {
-					span.allocCache >>= uint(theBit + 1)
+				if !(freeidx%64 == 0 && freeidx != nelems) {
+					span.allocCache = (aCache >> 1) >> (uint(theBit) & 63)
 					span.freeindex = freeidx
 					span.allocCount++
 					nextFreeFastResult = gclinkptr(uintptr(result)*elemsize + span.base())
@@ -1648,13 +1692,14 @@ func mallocgcSmallNoScanSC4(size uintptr, typ *_type, needzero bool) unsafe.Poin
 	{
 
 		var nextFreeFastResult gclinkptr
-		if span.allocCache != 0 {
-			theBit := sys.TrailingZeros64(span.allocCache)
+		if aCache := span.allocCache; aCache != 0 {
+			theBit := sys.TrailingZeros64(aCache)
 			result := span.freeindex + uint16(theBit)
-			if result < span.nelems {
+			nelems := span.nelems
+			if result < nelems {
 				freeidx := result + 1
-				if !(freeidx%64 == 0 && freeidx != span.nelems) {
-					span.allocCache >>= uint(theBit + 1)
+				if !(freeidx%64 == 0 && freeidx != nelems) {
+					span.allocCache = (aCache >> 1) >> (uint(theBit) & 63)
 					span.freeindex = freeidx
 					span.allocCount++
 					nextFreeFastResult = gclinkptr(uintptr(result)*elemsize + span.base())
@@ -1770,13 +1815,14 @@ func mallocgcSmallNoScanSC5(size uintptr, typ *_type, needzero bool) unsafe.Poin
 	{
 
 		var nextFreeFastResult gclinkptr
-		if span.allocCache != 0 {
-			theBit := sys.TrailingZeros64(span.allocCache)
+		if aCache := span.allocCache; aCache != 0 {
+			theBit := sys.TrailingZeros64(aCache)
 			result := span.freeindex + uint16(theBit)
-			if result < span.nelems {
+			nelems := span.nelems
+			if result < nelems {
 				freeidx := result + 1
-				if !(freeidx%64 == 0 && freeidx != span.nelems) {
-					span.allocCache >>= uint(theBit + 1)
+				if !(freeidx%64 == 0 && freeidx != nelems) {
+					span.allocCache = (aCache >> 1) >> (uint(theBit) & 63)
 					span.freeindex = freeidx
 					span.allocCount++
 					nextFreeFastResult = gclinkptr(uintptr(result)*elemsize + span.base())
@@ -1892,13 +1938,14 @@ func mallocgcSmallNoScanSC6(size uintptr, typ *_type, needzero bool) unsafe.Poin
 	{
 
 		var nextFreeFastResult gclinkptr
-		if span.allocCache != 0 {
-			theBit := sys.TrailingZeros64(span.allocCache)
+		if aCache := span.allocCache; aCache != 0 {
+			theBit := sys.TrailingZeros64(aCache)
 			result := span.freeindex + uint16(theBit)
-			if result < span.nelems {
+			nelems := span.nelems
+			if result < nelems {
 				freeidx := result + 1
-				if !(freeidx%64 == 0 && freeidx != span.nelems) {
-					span.allocCache >>= uint(theBit + 1)
+				if !(freeidx%64 == 0 && freeidx != nelems) {
+					span.allocCache = (aCache >> 1) >> (uint(theBit) & 63)
 					span.freeindex = freeidx
 					span.allocCount++
 					nextFreeFastResult = gclinkptr(uintptr(result)*elemsize + span.base())
@@ -2014,13 +2061,14 @@ func mallocgcSmallNoScanSC7(size uintptr, typ *_type, needzero bool) unsafe.Poin
 	{
 
 		var nextFreeFastResult gclinkptr
-		if span.allocCache != 0 {
-			theBit := sys.TrailingZeros64(span.allocCache)
+		if aCache := span.allocCache; aCache != 0 {
+			theBit := sys.TrailingZeros64(aCache)
 			result := span.freeindex + uint16(theBit)
-			if result < span.nelems {
+			nelems := span.nelems
+			if result < nelems {
 				freeidx := result + 1
-				if !(freeidx%64 == 0 && freeidx != span.nelems) {
-					span.allocCache >>= uint(theBit + 1)
+				if !(freeidx%64 == 0 && freeidx != nelems) {
+					span.allocCache = (aCache >> 1) >> (uint(theBit) & 63)
 					span.freeindex = freeidx
 					span.allocCount++
 					nextFreeFastResult = gclinkptr(uintptr(result)*elemsize + span.base())
@@ -2164,13 +2212,13 @@ func mallocgcTinySlowPath(size uintptr, typ *_type, needzero bool) unsafe.Pointe
 	const nbytes = 8192
 	const nelems = uint16((nbytes - unsafe.Sizeof(spanInlineMarkBits{})) / 16)
 	var nextFreeFastResult gclinkptr
-	if span.allocCache != 0 {
-		theBit := sys.TrailingZeros64(span.allocCache)
+	if aCache := span.allocCache; aCache != 0 {
+		theBit := sys.TrailingZeros64(aCache)
 		result := span.freeindex + uint16(theBit)
 		if result < nelems {
 			freeidx := result + 1
 			if !(freeidx%64 == 0 && freeidx != nelems) {
-				span.allocCache >>= uint(theBit + 1)
+				span.allocCache = (aCache >> 1) >> (uint(theBit) & 63)
 				span.freeindex = freeidx
 				span.allocCount++
 				nextFreeFastResult = gclinkptr(uintptr(result)*16 + span.base())
@@ -2276,13 +2324,14 @@ func mallocgcSmallScanSlowPath(size uintptr, typ *_type, needzero bool, spc span
 	{
 
 		var nextFreeFastResult gclinkptr
-		if span.allocCache != 0 {
-			theBit := sys.TrailingZeros64(span.allocCache)
+		if aCache := span.allocCache; aCache != 0 {
+			theBit := sys.TrailingZeros64(aCache)
 			result := span.freeindex + uint16(theBit)
-			if result < span.nelems {
+			nelems := span.nelems
+			if result < nelems {
 				freeidx := result + 1
-				if !(freeidx%64 == 0 && freeidx != span.nelems) {
-					span.allocCache >>= uint(theBit + 1)
+				if !(freeidx%64 == 0 && freeidx != nelems) {
+					span.allocCache = (aCache >> 1) >> (uint(theBit) & 63)
 					span.freeindex = freeidx
 					span.allocCount++
 					nextFreeFastResult = gclinkptr(uintptr(result)*elemsize + span.base())
@@ -2338,20 +2387,25 @@ func mallocgcSmallScanSlowPath(size uintptr, typ *_type, needzero bool, spc span
 		i := o / ptrBits
 		j := o % ptrBits
 		var bits uintptr = elemsize / goarch.PtrSize
+		if goarch.PtrSize == 8 && !goarch.BigEndian && bits == 8 {
 
-		var bitsIsPowerOfTwo = bits&(bits-1) == 0
-		if bits > ptrBits || (!bitsIsPowerOfTwo && j+bits > ptrBits) {
-
-			bits0 := ptrBits - j
-			bits1 := bits - bits0
-			dst0 := (*uintptr)(add(dst, (i+0)*goarch.PtrSize))
-			dst1 := (*uintptr)(add(dst, (i+1)*goarch.PtrSize))
-			*dst0 = (*dst0)&(^uintptr(0)>>bits0) | (src << j)
-			*dst1 = (*dst1)&^((1<<bits1)-1) | (src >> bits0)
+			*(*uint8)(add(dst, o>>3)) = uint8(src)
 		} else {
 
-			dst := (*uintptr)(add(dst, i*goarch.PtrSize))
-			*dst = (*dst)&^(((1<<(min(bits, ptrBits)))-1)<<j) | (src << j)
+			var bitsIsPowerOfTwo = bits&(bits-1) == 0
+			if bits > ptrBits || (!bitsIsPowerOfTwo && j+bits > ptrBits) {
+
+				bits0 := ptrBits - j
+				bits1 := bits - bits0
+				dst0 := (*uintptr)(add(dst, (i+0)*goarch.PtrSize))
+				dst1 := (*uintptr)(add(dst, (i+1)*goarch.PtrSize))
+				*dst0 = (*dst0)&(^uintptr(0)>>bits0) | (src << j)
+				*dst1 = (*dst1)&^((1<<bits1)-1) | (src >> bits0)
+			} else {
+
+				dst := (*uintptr)(add(dst, i*goarch.PtrSize))
+				*dst = (*dst)&^(((1<<(min(bits, ptrBits)))-1)<<j) | (src << j)
+			}
 		}
 
 		const doubleCheck = false
@@ -2465,13 +2519,14 @@ func mallocgcSmallNoScanSlowPath(size uintptr, typ *_type, needzero bool, spc sp
 	{
 
 		var nextFreeFastResult gclinkptr
-		if span.allocCache != 0 {
-			theBit := sys.TrailingZeros64(span.allocCache)
+		if aCache := span.allocCache; aCache != 0 {
+			theBit := sys.TrailingZeros64(aCache)
 			result := span.freeindex + uint16(theBit)
-			if result < span.nelems {
+			nelems := span.nelems
+			if result < nelems {
 				freeidx := result + 1
-				if !(freeidx%64 == 0 && freeidx != span.nelems) {
-					span.allocCache >>= uint(theBit + 1)
+				if !(freeidx%64 == 0 && freeidx != nelems) {
+					span.allocCache = (aCache >> 1) >> (uint(theBit) & 63)
 					span.freeindex = freeidx
 					span.allocCount++
 					nextFreeFastResult = gclinkptr(uintptr(result)*elemsize + span.base())

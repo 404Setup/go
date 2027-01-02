@@ -932,6 +932,42 @@ func (h *mheap) reclaimChunk(arenas []arenaIdx, pageIdx, n uintptr) uintptr {
 	if !sl.valid {
 		return 0
 	}
+	const reclaimBatch = 16
+	var acquired [reclaimBatch]sweepLocked
+	var toFree [reclaimBatch]*mspan
+	nAcq := 0
+
+	flushBatch := func() {
+		unlock(&h.lock)
+		nToFree := 0
+		for k := 0; k < nAcq; k++ {
+			s := acquired[k].mspan
+			npages := s.npages
+			freed, needHeapFree := acquired[k].sweep1(false, true)
+			if freed {
+				nFreed += npages
+			}
+			if needHeapFree {
+				toFree[nToFree] = s
+				nToFree++
+			}
+		}
+		if nToFree > 0 && traceAllocFreeEnabled() {
+			trace := traceAcquire()
+			if trace.ok() {
+				for k := 0; k < nToFree; k++ {
+					trace.SpanFree(toFree[k])
+				}
+				traceRelease(trace)
+			}
+		}
+		lock(&h.lock)
+		if nToFree > 0 {
+			h.freeSpansLocked(toFree[:nToFree])
+		}
+		nAcq = 0
+	}
+
 	for n > 0 {
 		ai := arenas[pageIdx/pagesPerArena]
 		ha := h.arenas[ai.l1()][ai.l2()]
@@ -964,29 +1000,28 @@ func (h *mheap) reclaimChunk(arenas []arenaIdx, pageIdx, n uintptr) uintptr {
 				j := uint(sys.TrailingZeros64(uint64(inUseUnmarked)))
 				inUseUnmarked &^= uintptr(1) << j
 				s := ha.spans[arenaPage+uint(i)*8+j]
-				if s, ok := sl.tryAcquire(s); ok {
-					npages := s.npages
-					unlock(&h.lock)
-					if s.sweep(false) {
-						nFreed += npages
-					}
-					lock(&h.lock)
-					if j == goarch.PtrSize*8-1 {
-						break
-					}
-					// Reload inUse. It's possible nearby
-					// spans were freed when we dropped the
-					// lock and we don't want to get stale
-					// pointers from the spans array.
-					inUseUnmarked = atomic.Loaduintptr((*uintptr)(unsafe.Pointer(&inUse[i]))) &^ *(*uintptr)(unsafe.Pointer(&marked[i]))
-					if goarch.BigEndian {
-						if goarch.PtrSize == 8 {
-							inUseUnmarked = uintptr(sys.Bswap64(uint64(inUseUnmarked)))
-						} else {
-							inUseUnmarked = uintptr(sys.Bswap32(uint32(inUseUnmarked)))
+				if ss, ok := sl.tryAcquire(s); ok {
+					acquired[nAcq] = ss
+					nAcq++
+					if nAcq == reclaimBatch {
+						flushBatch()
+						if j == goarch.PtrSize*8-1 {
+							break
 						}
+						// Reload inUse. It's possible nearby
+						// spans were freed when we dropped the
+						// lock and we don't want to get stale
+						// pointers from the spans array.
+						inUseUnmarked = atomic.Loaduintptr((*uintptr)(unsafe.Pointer(&inUse[i]))) &^ *(*uintptr)(unsafe.Pointer(&marked[i]))
+						if goarch.BigEndian {
+							if goarch.PtrSize == 8 {
+								inUseUnmarked = uintptr(sys.Bswap64(uint64(inUseUnmarked)))
+							} else {
+								inUseUnmarked = uintptr(sys.Bswap32(uint32(inUseUnmarked)))
+							}
+						}
+						inUseUnmarked &^= (uintptr(1) << (j + 1)) - 1
 					}
-					inUseUnmarked &^= (uintptr(1) << (j + 1)) - 1
 				}
 			}
 		}
@@ -994,6 +1029,9 @@ func (h *mheap) reclaimChunk(arenas []arenaIdx, pageIdx, n uintptr) uintptr {
 		// Advance.
 		pageIdx += uintptr(len(inUse) * 8)
 		n -= uintptr(len(inUse) * 8)
+	}
+	if nAcq > 0 {
+		flushBatch()
 	}
 	sweep.active.end(sl)
 	trace := traceAcquire()
@@ -1581,8 +1619,7 @@ func (h *mheap) initSpan(s *mspan, typ spanAllocType, spanclass spanClass, base,
 		s.freeindex = 0
 		s.freeIndexForScan = 0
 		s.allocCache = ^uint64(0) // all 1s indicating all free.
-		s.gcmarkBits = newMarkBits(uintptr(s.nelems))
-		s.allocBits = newAllocBits(uintptr(s.nelems))
+		s.gcmarkBits, s.allocBits = newMarkAndAllocBits(uintptr(s.nelems))
 
 		// Adjust s.limit down to the object-containing part of the span.
 		s.limit = s.base() + s.elemsize*uintptr(s.nelems)
@@ -1785,6 +1822,97 @@ func (h *mheap) freeSpan(s *mspan) {
 		h.freeSpanLocked(s, spanAllocHeap)
 		unlock(&h.lock)
 	})
+}
+
+// freeSpans frees a batch of heap spans back into the heap under a single
+// heap lock acquisition and batched stats updates.
+func (h *mheap) freeSpans(spans []*mspan) {
+	if len(spans) == 0 {
+		return
+	}
+	systemstack(func() {
+		if traceAllocFreeEnabled() {
+			trace := traceAcquire()
+			if trace.ok() {
+				for _, s := range spans {
+					trace.SpanFree(s)
+				}
+				traceRelease(trace)
+			}
+		}
+
+		lock(&h.lock)
+		h.freeSpansLocked(spans)
+		unlock(&h.lock)
+	})
+}
+
+// freeSpansLocked frees a batch of in-use heap spans (spanAllocHeap) back to
+// the heap under a single pagesInUse, gcController, and heapStats update.
+//
+// h.lock must be held.
+func (h *mheap) freeSpansLocked(spans []*mspan) {
+	assertLockHeld(&h.lock)
+	if len(spans) == 0 {
+		return
+	}
+
+	var totalPages uintptr
+	for _, s := range spans {
+		if msanenabled {
+			base := unsafe.Pointer(s.base())
+			bytes := s.npages << gc.PageShift
+			msanfree(base, bytes)
+		}
+		if asanenabled {
+			base := unsafe.Pointer(s.base())
+			bytes := s.npages << gc.PageShift
+			asanpoison(base, bytes)
+		}
+		if valgrindenabled {
+			base := s.base()
+			valgrindMempoolFree(unsafe.Pointer(arenaBase(arenaIndex(base))), unsafe.Pointer(base))
+		}
+
+		if s.state.get() != mSpanInUse {
+			throw("mheap.freeSpanLocked - invalid span state")
+		}
+		if s.isUserArenaChunk {
+			throw("mheap.freeSpanLocked - invalid free of user arena chunk")
+		}
+		if s.allocCount != 0 || s.sweepgen != h.sweepgen {
+			print("mheap.freeSpanLocked - span ", s, " ptr ", hex(s.base()), " allocCount ", s.allocCount, " sweepgen ", s.sweepgen, "/", h.sweepgen, "\n")
+			throw("mheap.freeSpanLocked - invalid free")
+		}
+
+		totalPages += s.npages
+
+		// Clear in-use bit in arena page bitmap.
+		arena, pageIdx, pageMask := pageIndexOf(s.base())
+		atomic.And8(&arena.pageInUse[pageIdx], ^pageMask)
+
+		// Clear small heap span bit if necessary.
+		if gcUsesSpanInlineMarkBits(s.elemsize) {
+			atomic.And8(&arena.pageUseSpanInlineMarkBits[pageIdx], ^pageMask)
+		}
+
+		// Mark the space as free.
+		h.pages.free(s.base(), s.npages)
+
+		// Free the span structure. We no longer have a use for it.
+		s.state.set(mSpanDead)
+		h.freeMSpanLocked(s)
+	}
+
+	h.pagesInUse.Add(-totalPages)
+
+	nbytes := totalPages * pageSize
+	gcController.heapFree.add(int64(nbytes))
+	gcController.heapInUse.add(-int64(nbytes))
+
+	stats := memstats.heapStats.acquire()
+	atomic.Xaddint64(&stats.inHeap, -int64(nbytes))
+	memstats.heapStats.release()
 }
 
 // freeManual frees a manually-managed span returned by allocManual.
@@ -3014,7 +3142,22 @@ func (b *gcBitsArena) tryAlloc(bytes uintptr) *gcBits {
 func newMarkBits(nelems uintptr) *gcBits {
 	blocksNeeded := (nelems + 63) / 64
 	bytesNeeded := blocksNeeded * 8
+	return newMarkBitsBytes(bytesNeeded)
+}
 
+// newMarkAndAllocBits allocates both gcmarkBits and allocBits for a freshly
+// initialized span in a single atomic bump allocation, halving contention on
+// gcBitsArenas.next.free and placing both bitmaps adjacent in memory.
+func newMarkAndAllocBits(nelems uintptr) (markBits, allocBits *gcBits) {
+	blocksNeeded := (nelems + 63) / 64
+	bytesNeeded := blocksNeeded * 8
+	p := newMarkBitsBytes(bytesNeeded * 2)
+	return p, (*gcBits)(unsafe.Pointer(addb(&p.x, bytesNeeded)))
+}
+
+// newMarkBitsBytes allocates bytesNeeded (a multiple of 8) zeroed, 8-byte
+// aligned bytes from gcBitsArenas.next.
+func newMarkBitsBytes(bytesNeeded uintptr) *gcBits {
 	// Try directly allocating from the current head arena.
 	head := (*gcBitsArena)(atomic.Loadp(unsafe.Pointer(&gcBitsArenas.next)))
 	if p := head.tryAlloc(bytesNeeded); p != nil {
@@ -3119,7 +3262,12 @@ func newArenaMayUnlock() *gcBitsArena {
 	} else {
 		result = gcBitsArenas.free
 		gcBitsArenas.free = gcBitsArenas.free.next
+		// Drop the lock while zeroing the 64 KiB arena so other threads
+		// aren't blocked behind a large memclr. Callers already re-check
+		// gcBitsArenas.next after newArenaMayUnlock returns.
+		unlock(&gcBitsArenas.lock)
 		memclrNoHeapPointers(unsafe.Pointer(result), gcBitsChunkBytes)
+		lock(&gcBitsArenas.lock)
 	}
 	result.next = nil
 	// If result.bits is not 8 byte aligned adjust index so

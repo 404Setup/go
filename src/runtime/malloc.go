@@ -932,7 +932,7 @@ func nextFreeFast(s *mspan) gclinkptr {
 			if freeidx%64 == 0 && freeidx != s.nelems {
 				return 0
 			}
-			s.allocCache >>= uint(theBit + 1)
+			s.allocCache = (s.allocCache >> 1) >> uint(theBit)
 			s.freeindex = freeidx
 			s.allocCount++
 			return gclinkptr(uintptr(result)*s.elemsize + s.base())
