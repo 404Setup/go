@@ -19,12 +19,16 @@ package cgotest
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 #include <sys/stat.h>
 #include <errno.h>
-#cgo !darwin LDFLAGS: -lm
+#cgo !darwin,!windows LDFLAGS: -lm
+#cgo windows CFLAGS: -D_CRT_SECURE_NO_WARNINGS
 
-#ifndef WIN32
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <unistd.h>
 #include <pthread.h>
 #include <signal.h>
 #endif
@@ -230,7 +234,7 @@ int hola = 0;
 int testHola() { return hola; }
 
 // issue 3250
-#ifdef WIN32
+#ifdef _WIN32
 void testSendSIG() {}
 #else
 static void *thread(void *p) {
@@ -284,7 +288,7 @@ const float _expB = 3.14159;
 const short _expC = 0x55aa;
 const int _expD = 0xdeadbeef;
 
-#ifdef WIN32
+#ifdef _WIN32
 void g(void) {}
 void g2(int x, char a, float b, short c, int d) {}
 #else
@@ -393,7 +397,7 @@ int issue5242(foo f, bar b) {
 // issue 5337
 // Verify that we can withstand SIGPROF received on foreign threads
 
-#ifdef WIN32
+#ifdef _WIN32
 void test5337() {}
 #else
 static void *thread1(void *p) {
@@ -838,6 +842,15 @@ const unsigned long long int issue26066 = (const unsigned long long) -1;
 // where va_list expands to a named char* type.
 typedef va_list TypeOne;
 typedef char *TypeTwo;
+
+// issues 3775 and 27660
+void cgoSleep(unsigned int milliseconds) {
+#ifdef _WIN32
+	Sleep(milliseconds);
+#else
+	usleep(milliseconds * 1000);
+#endif
+}
 
 // issue 28540
 
@@ -2194,7 +2207,7 @@ func test27660(t *testing.T) {
 			for ctx.Err() == nil {
 				// Sleep in C for long enough that it is likely that the runtime
 				// will retake this goroutine's currently wired P.
-				C.usleep(1000 /* 1ms */)
+				C.cgoSleep(1)
 				runtime.Gosched() // avoid starvation (see #28701)
 			}
 		}()

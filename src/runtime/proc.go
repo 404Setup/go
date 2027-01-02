@@ -350,7 +350,7 @@ func main() {
 
 // os_beforeExit is called from os.Exit(0).
 //
-//go:linkname os_beforeExit os.runtime_beforeExit
+//go:linknamestd os_beforeExit os.runtime_beforeExit
 func os_beforeExit(exitCode int) {
 	runExitHooks(exitCode)
 	if exitCode == 0 && raceenabled {
@@ -1099,7 +1099,7 @@ func makeProfStackFP() []uintptr {
 // trace.
 func makeProfStack() []uintptr { return make([]uintptr, debug.profstackdepth) }
 
-//go:linkname pprof_makeProfStack
+//go:linknamestd pprof_makeProfStack
 func pprof_makeProfStack() []uintptr { return makeProfStack() }
 
 func (mp *m) becomeSpinning() {
@@ -5390,7 +5390,7 @@ var pendingPreemptSignals atomic.Int32
 
 // Called from syscall package before Exec.
 //
-//go:linkname syscall_runtime_BeforeExec syscall.runtime_BeforeExec
+//go:linknamestd syscall_runtime_BeforeExec syscall.runtime_BeforeExec
 func syscall_runtime_BeforeExec() {
 	// Prevent thread creation during exec.
 	execLock.lock()
@@ -5406,7 +5406,7 @@ func syscall_runtime_BeforeExec() {
 
 // Called from syscall package after Exec.
 //
-//go:linkname syscall_runtime_AfterExec syscall.runtime_AfterExec
+//go:linknamestd syscall_runtime_AfterExec syscall.runtime_AfterExec
 func syscall_runtime_AfterExec() {
 	execLock.unlock()
 }
@@ -5868,7 +5868,7 @@ func gcount(includeSys bool) int32 {
 // goroutineleakcount returns the number of leaked goroutines last reported by
 // the runtime.
 //
-//go:linkname goroutineleakcount runtime/pprof.runtime_goroutineleakcount
+//go:linknamestd goroutineleakcount runtime/pprof.runtime_goroutineleakcount
 func goroutineleakcount() int {
 	return work.goroutineLeak.count
 }
@@ -8029,7 +8029,7 @@ func (l *gList) pop() *g {
 	return gp
 }
 
-//go:linkname setMaxThreads runtime/debug.setMaxThreads
+//go:linknamestd setMaxThreads runtime/debug.setMaxThreads
 func setMaxThreads(in int) (out int) {
 	lock(&sched.lock)
 	out = int(sched.maxmcount)
@@ -8080,25 +8080,25 @@ func procUnpin() {
 	gp.m.locks--
 }
 
-//go:linkname sync_runtime_procPin sync.runtime_procPin
+//go:linknamestd sync_runtime_procPin sync.runtime_procPin
 //go:nosplit
 func sync_runtime_procPin() int {
 	return procPin()
 }
 
-//go:linkname sync_runtime_procUnpin sync.runtime_procUnpin
+//go:linknamestd sync_runtime_procUnpin sync.runtime_procUnpin
 //go:nosplit
 func sync_runtime_procUnpin() {
 	procUnpin()
 }
 
-//go:linkname sync_atomic_runtime_procPin sync/atomic.runtime_procPin
+//go:linknamestd sync_atomic_runtime_procPin sync/atomic.runtime_procPin
 //go:nosplit
 func sync_atomic_runtime_procPin() int {
 	return procPin()
 }
 
-//go:linkname sync_atomic_runtime_procUnpin sync/atomic.runtime_procUnpin
+//go:linknamestd sync_atomic_runtime_procUnpin sync/atomic.runtime_procUnpin
 //go:nosplit
 func sync_atomic_runtime_procUnpin() {
 	procUnpin()
@@ -8106,7 +8106,7 @@ func sync_atomic_runtime_procUnpin() {
 
 // Active spinning for sync.Mutex.
 //
-//go:linkname internal_sync_runtime_canSpin internal/sync.runtime_canSpin
+//go:linknamestd internal_sync_runtime_canSpin internal/sync.runtime_canSpin
 //go:nosplit
 func internal_sync_runtime_canSpin(i int) bool {
 	// sync.Mutex is cooperative, so we are conservative with spinning.
@@ -8123,7 +8123,7 @@ func internal_sync_runtime_canSpin(i int) bool {
 	return true
 }
 
-//go:linkname internal_sync_runtime_doSpin internal/sync.runtime_doSpin
+//go:linknamestd internal_sync_runtime_doSpin internal/sync.runtime_doSpin
 //go:nosplit
 func internal_sync_runtime_doSpin() {
 	procyield(active_spin_cnt)

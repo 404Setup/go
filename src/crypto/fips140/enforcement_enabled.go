@@ -27,11 +27,11 @@ func enforced() bool {
 	return enabled && !isBypassed()
 }
 
-//go:linkname setBypass
+//go:linknamestd setBypass
 func setBypass()
 
-//go:linkname isBypassed
+//go:linknamestd isBypassed
 func isBypassed() bool
 
-//go:linkname unsetBypass
+//go:linknamestd unsetBypass
 func unsetBypass()
